@@ -1302,7 +1302,7 @@ torch::Tensor flash_attn_forward(
     const int B=Q.size(0),H=Q.size(1),N=Q.size(2),D=Q.size(3);
     TORCH_CHECK(D==40||D==64||D==128, "head_dim 40/64/128");
 
-    auto O = torch::zeros_like(Q);
+    auto O = torch::empty_like(Q);  // every output element is written
     float sc = 1.0f/sqrtf((float)D);
     float sc_log2e = sc * LOG2E_F;
     auto d = [&](){
