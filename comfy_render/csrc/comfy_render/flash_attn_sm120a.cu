@@ -40,6 +40,26 @@ __device__ __forceinline__ uint32_t pack_bf16_pair(float a, float b) {
 // Smem: Q/V[8KB] + K_A[8KB] + K_B[8KB] = 24KB
 // Pipeline: V[t] load → QK^T → K[t+1] prefetch → wait V → softmax → P@V
 // ════════════════════════════════════════════��══════════════════════════
+// Single-instruction zero-fill cp.async: src-size 0 writes 16 zero bytes, no branch.
+__device__ __forceinline__ void cp_async_16_zfill(uint32_t dst, const void* src, bool pred) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(dst), "l"(src), "r"(pred ? 16 : 0));
+}
+
+// Unrolled 64-row x 64-col BF16 tile load (128 threads, 4 x 16B chunks each)
+// into a swz<64> tile. smem_off/g_off are per-thread offsets hoisted out of the loop.
+__device__ __forceinline__ void load_tile64_d64(
+    uint32_t smem_base, const __nv_bfloat16* g_tile, int rows_left,
+    uint32_t smem_off, int g_off, int row0
+) {
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const bool ok = row0 + i * 16 < rows_left;
+        const __nv_bfloat16* src = g_tile + (ok ? g_off + i * 16 * 64 : 0);
+        cp_async_16_zfill(smem_base + smem_off + i * 16 * 64 * 2, src, ok);
+    }
+}
+
 template <bool CAUSAL>
 __global__ void __launch_bounds__(128)
 flash_attn_mma_d64(
@@ -116,11 +136,16 @@ flash_attn_mma_d64(
     const int kv_end = CAUSAL ? min(kv_tiles, (q_start + Br + Bc - 1) / Bc) : kv_tiles;
     int k_phase = 0;
 
+    // Per-thread tile-load offsets (hoisted): chunk i covers row tid/8 + 16*i
+    const int ld_row0 = tid / 8, ld_col8 = (tid % 8) * 8;
+    const uint32_t ld_soff = swz<D>(ld_row0, ld_col8) * 2;
+    const int ld_goff = ld_row0 * D + ld_col8;
+    const uint32_t v_s = static_cast<uint32_t>(__cvta_generic_to_shared(v_smem));
+    const uint32_t ka_s = static_cast<uint32_t>(__cvta_generic_to_shared(k_smem_a));
+    const uint32_t kb_s = static_cast<uint32_t>(__cvta_generic_to_shared(k_smem_b));
+
     // ─── Prologue: prefetch K[0] ─────────────────────────────────────
-    for (int ci = tid; ci < TILE_CHUNKS; ci += BLOCK) {
-        int row = ci / (D / 8), col8 = (ci % (D / 8)) * 8;
-        bk::cp_async_128_zfill(&k_smem_a[swz<D>(row, col8)], &K_ptr[row * D + col8], row < N);
-    }
+    load_tile64_d64(ka_s, K_ptr, N, ld_soff, ld_goff, ld_row0);
     bk::cp_async_commit();
     bk::cp_async_wait_all();
     __syncthreads();
@@ -132,11 +157,7 @@ flash_attn_mma_d64(
         const bool has_next = (kv_t + 1 < kv_end);
 
         // ── V async load (overlaps with QK^T compute) ────────────────
-        for (int ci = tid; ci < TILE_CHUNKS; ci += BLOCK) {
-            int row = ci / (D / 8), col8 = (ci % (D / 8)) * 8;
-            int gr = kv_start + row;
-            bk::cp_async_128_zfill(&v_smem[swz<D>(row, col8)], &V_ptr[gr * D + col8], gr < N);
-        }
+        load_tile64_d64(v_s, V_ptr + (size_t)kv_start * D, N - kv_start, ld_soff, ld_goff, ld_row0);
         bk::cp_async_commit();
 
         // ── S = Q_regs @ K^T (K already in k_cur from double-buffer) ─
@@ -159,12 +180,7 @@ flash_attn_mma_d64(
         // ── K[next] prefetch ─────────────────────────────��────────────
         if (has_next) {
             int nxt = (kv_t + 1) * Bc;
-            __nv_bfloat16* k_nxt = k_phase ? k_smem_a : k_smem_b;
-            for (int ci = tid; ci < TILE_CHUNKS; ci += BLOCK) {
-                int row = ci / (D / 8), col8 = (ci % (D / 8)) * 8;
-                int gr = nxt + row;
-                bk::cp_async_128_zfill(&k_nxt[swz<D>(row, col8)], &K_ptr[gr * D + col8], gr < N);
-            }
+            load_tile64_d64(k_phase ? ka_s : kb_s, K_ptr + (size_t)nxt * D, N - nxt, ld_soff, ld_goff, ld_row0);
             bk::cp_async_commit();
         }
 
@@ -174,16 +190,21 @@ flash_attn_mma_d64(
         __syncthreads();
 
         // ── Softmax ─────────────────────────────────��────────────────
+        // Mask only edge/diagonal tiles (CTA-uniform branch). Rows >= N need no
+        // mask: their Q was zero-filled, so S is finite, and they are never stored.
+        if (kv_start + Bc > N || (CAUSAL && kv_start + Bc - 1 > q_start)) {
+            #pragma unroll
+            for (int n = 0; n < N_TILES; n++) {
+                int col0 = n*8+(lane%4)*2, kv0 = kv_start+col0, kv1 = kv0+1;
+                if (kv0>=N||(CAUSAL&&kv0>global_row_a)) s_acc[n*4]=-FLT_MAX;
+                if (kv1>=N||(CAUSAL&&kv1>global_row_a)) s_acc[n*4+1]=-FLT_MAX;
+                if (kv0>=N||(CAUSAL&&kv0>global_row_b)) s_acc[n*4+2]=-FLT_MAX;
+                if (kv1>=N||(CAUSAL&&kv1>global_row_b)) s_acc[n*4+3]=-FLT_MAX;
+            }
+        }
         float rmax_a = -FLT_MAX, rmax_b = -FLT_MAX;
         #pragma unroll
         for (int n = 0; n < N_TILES; n++) {
-            int col0 = n*8+(lane%4)*2, kv0 = kv_start+col0, kv1 = kv0+1;
-            if (kv0>=N||(CAUSAL&&kv0>global_row_a)) s_acc[n*4]=-FLT_MAX;
-            if (kv1>=N||(CAUSAL&&kv1>global_row_a)) s_acc[n*4+1]=-FLT_MAX;
-            if (kv0>=N||(CAUSAL&&kv0>global_row_b)) s_acc[n*4+2]=-FLT_MAX;
-            if (kv1>=N||(CAUSAL&&kv1>global_row_b)) s_acc[n*4+3]=-FLT_MAX;
-            if (global_row_a>=N){s_acc[n*4]=-FLT_MAX;s_acc[n*4+1]=-FLT_MAX;}
-            if (global_row_b>=N){s_acc[n*4+2]=-FLT_MAX;s_acc[n*4+3]=-FLT_MAX;}
             rmax_a=fmaxf(rmax_a,fmaxf(s_acc[n*4],s_acc[n*4+1]));
             rmax_b=fmaxf(rmax_b,fmaxf(s_acc[n*4+2],s_acc[n*4+3]));
         }
