@@ -60,6 +60,24 @@ __device__ __forceinline__ void load_tile64_d64(
     }
 }
 
+// Generic unrolled 64-row tile load into a swz<DS> smem tile from a global tile
+// with row stride DG (DG <= DS; cols >= DG are zero-filled). Branchless.
+template <int DS, int DG>
+__device__ __forceinline__ void load_tile64(
+    uint32_t smem_base, const __nv_bfloat16* g_tile, int rows_left, int tid
+) {
+    constexpr int CPR = DS / 8, RPI = 128 / CPR, ITERS = 64 / RPI;
+    const int row0 = tid / CPR, c8 = (tid % CPR) * 8;
+    const bool col_ok = c8 + 8 <= DG;
+    const uint32_t soff = swz<DS>(row0, c8) * 2;
+    #pragma unroll
+    for (int i = 0; i < ITERS; i++) {
+        const bool ok = col_ok && (row0 + i * RPI < rows_left);
+        const __nv_bfloat16* src = g_tile + (ok ? (row0 + i * RPI) * DG + c8 : 0);
+        cp_async_16_zfill(smem_base + soff + i * RPI * DS * 2, src, ok);
+    }
+}
+
 template <bool CAUSAL>
 __global__ void __launch_bounds__(128)
 flash_attn_mma_d64(
@@ -833,10 +851,7 @@ flash_attn_mma_d128(
     const int kv_end = CAUSAL ? min(kv_tiles, (q_start + Br + Bc - 1) / Bc) : kv_tiles;
     int k_phase = 0;
 
-    for (int ci = tid; ci < TILE_CHUNKS; ci += BLOCK) {
-        int row = ci / (D / 8), col8 = (ci % (D / 8)) * 8;
-        bk::cp_async_128_zfill(&k_smem_a[swz<D>(row, col8)], &K_ptr[row * D + col8], row < N);
-    }
+    load_tile64<D, D>(static_cast<uint32_t>(__cvta_generic_to_shared(k_smem_a)), K_ptr, N, tid);
     bk::cp_async_commit(); bk::cp_async_wait_all(); __syncthreads();
 
     for (int kv_t = 0; kv_t < kv_end; kv_t++) {
@@ -844,11 +859,7 @@ flash_attn_mma_d128(
         __nv_bfloat16* k_cur = k_phase ? k_smem_b : k_smem_a;
         const bool has_next = (kv_t + 1 < kv_end);
 
-        for (int ci = tid; ci < TILE_CHUNKS; ci += BLOCK) {
-            int row = ci / (D / 8), col8 = (ci % (D / 8)) * 8;
-            int gr = kv_start + row;
-            bk::cp_async_128_zfill(&v_smem[swz<D>(row, col8)], &V_ptr[gr * D + col8], gr < N);
-        }
+        load_tile64<D, D>(static_cast<uint32_t>(__cvta_generic_to_shared(v_smem)), V_ptr + (size_t)kv_start * D, N - kv_start, tid);
         bk::cp_async_commit();
 
         float s_acc[S_ACC];
@@ -870,26 +881,28 @@ flash_attn_mma_d128(
         if (has_next) {
             int nxt = (kv_t+1)*Bc;
             __nv_bfloat16* k_nxt = k_phase ? k_smem_a : k_smem_b;
-            for (int ci = tid; ci < TILE_CHUNKS; ci += BLOCK) {
-                int row = ci/(D/8), col8 = (ci%(D/8))*8; int gr = nxt+row;
-                bk::cp_async_128_zfill(&k_nxt[swz<D>(row,col8)],&K_ptr[gr*D+col8],gr<N);
-            }
+            load_tile64<D, D>(static_cast<uint32_t>(__cvta_generic_to_shared(k_nxt)), K_ptr + (size_t)nxt * D, N - nxt, tid);
             bk::cp_async_commit();
         }
 
         if (has_next) bk::cp_async_wait<1>(); else bk::cp_async_wait<0>();
         __syncthreads();
 
+        // Mask only edge/diagonal tiles (CTA-uniform). Rows >= N: Q zero-filled, never stored.
+        if (kv_start + Bc > N || (CAUSAL && kv_start + Bc - 1 > q_start)) {
+            #pragma unroll
+            for(int n=0;n<QKT_N;n++){
+                int si=n*4,col0=n*8+(lane%4)*2,kv0=kv_start+col0,kv1=kv0+1;
+                if(kv0>=N||(CAUSAL&&kv0>global_row_a))s_acc[si]=-FLT_MAX;
+                if(kv1>=N||(CAUSAL&&kv1>global_row_a))s_acc[si+1]=-FLT_MAX;
+                if(kv0>=N||(CAUSAL&&kv0>global_row_b))s_acc[si+2]=-FLT_MAX;
+                if(kv1>=N||(CAUSAL&&kv1>global_row_b))s_acc[si+3]=-FLT_MAX;
+            }
+        }
         float rmax_a=-FLT_MAX,rmax_b=-FLT_MAX;
         #pragma unroll
         for(int n=0;n<QKT_N;n++){
-            int si=n*4,col0=n*8+(lane%4)*2,kv0=kv_start+col0,kv1=kv0+1;
-            if(kv0>=N||(CAUSAL&&kv0>global_row_a))s_acc[si]=-FLT_MAX;
-            if(kv1>=N||(CAUSAL&&kv1>global_row_a))s_acc[si+1]=-FLT_MAX;
-            if(kv0>=N||(CAUSAL&&kv0>global_row_b))s_acc[si+2]=-FLT_MAX;
-            if(kv1>=N||(CAUSAL&&kv1>global_row_b))s_acc[si+3]=-FLT_MAX;
-            if(global_row_a>=N){s_acc[si]=-FLT_MAX;s_acc[si+1]=-FLT_MAX;}
-            if(global_row_b>=N){s_acc[si+2]=-FLT_MAX;s_acc[si+3]=-FLT_MAX;}
+            int si=n*4;
             rmax_a=fmaxf(rmax_a,fmaxf(s_acc[si],s_acc[si+1]));
             rmax_b=fmaxf(rmax_b,fmaxf(s_acc[si+2],s_acc[si+3]));
         }
@@ -1038,11 +1051,7 @@ flash_attn_mma_d40(
     int k_phase = 0;
 
     // ─── Prologue: prefetch K[0] ────────────────────────────────────
-    for (int ci = tid; ci < TILE_CHUNKS; ci += BLOCK) {
-        int row = ci / (DP / 8), col8 = (ci % (DP / 8)) * 8;
-        bk::cp_async_128_zfill(&k_smem_a[swz<DP>(row, col8)],
-            &K_ptr[row * D + col8], (row < N) && (col8 + 8 <= D));
-    }
+    load_tile64<DP, D>(static_cast<uint32_t>(__cvta_generic_to_shared(k_smem_a)), K_ptr, N, tid);
     bk::cp_async_commit();
     bk::cp_async_wait_all();
     __syncthreads();
@@ -1054,12 +1063,7 @@ flash_attn_mma_d40(
         const bool has_next = (kv_t + 1 < kv_end);
 
         // ── V async load (zero-fill padding cols) ────────────────────
-        for (int ci = tid; ci < TILE_CHUNKS; ci += BLOCK) {
-            int row = ci / (DP / 8), col8 = (ci % (DP / 8)) * 8;
-            int gr = kv_start + row;
-            bk::cp_async_128_zfill(&v_smem[swz<DP>(row, col8)],
-                &V_ptr[gr * D + col8], (gr < N) && (col8 + 8 <= D));
-        }
+        load_tile64<DP, D>(static_cast<uint32_t>(__cvta_generic_to_shared(v_smem)), V_ptr + (size_t)kv_start * D, N - kv_start, tid);
         bk::cp_async_commit();
 
         // ── S = Q_regs @ K^T ────────────────────────────────────────
@@ -1083,12 +1087,7 @@ flash_attn_mma_d40(
         if (has_next) {
             int nxt = (kv_t + 1) * Bc;
             __nv_bfloat16* k_nxt = k_phase ? k_smem_a : k_smem_b;
-            for (int ci = tid; ci < TILE_CHUNKS; ci += BLOCK) {
-                int row = ci / (DP / 8), col8 = (ci % (DP / 8)) * 8;
-                int gr = nxt + row;
-                bk::cp_async_128_zfill(&k_nxt[swz<DP>(row, col8)],
-                    &K_ptr[gr * D + col8], (gr < N) && (col8 + 8 <= D));
-            }
+            load_tile64<DP, D>(static_cast<uint32_t>(__cvta_generic_to_shared(k_nxt)), K_ptr + (size_t)nxt * D, N - nxt, tid);
             bk::cp_async_commit();
         }
 
@@ -1098,16 +1097,20 @@ flash_attn_mma_d40(
         __syncthreads();
 
         // ── Softmax ─────────────────────────────────────────────────
+        // Mask only edge/diagonal tiles (CTA-uniform). Rows >= N: Q zero-filled, never stored.
+        if (kv_start + Bc > N || (CAUSAL && kv_start + Bc - 1 > q_start)) {
+            #pragma unroll
+            for (int n = 0; n < N_TILES; n++) {
+                int col0 = n*8+(lane%4)*2, kv0 = kv_start+col0, kv1 = kv0+1;
+                if (kv0>=N||(CAUSAL&&kv0>global_row_a)) s_acc[n*4]=-FLT_MAX;
+                if (kv1>=N||(CAUSAL&&kv1>global_row_a)) s_acc[n*4+1]=-FLT_MAX;
+                if (kv0>=N||(CAUSAL&&kv0>global_row_b)) s_acc[n*4+2]=-FLT_MAX;
+                if (kv1>=N||(CAUSAL&&kv1>global_row_b)) s_acc[n*4+3]=-FLT_MAX;
+            }
+        }
         float rmax_a = -FLT_MAX, rmax_b = -FLT_MAX;
         #pragma unroll
         for (int n = 0; n < N_TILES; n++) {
-            int col0 = n*8+(lane%4)*2, kv0 = kv_start+col0, kv1 = kv0+1;
-            if (kv0>=N||(CAUSAL&&kv0>global_row_a)) s_acc[n*4]=-FLT_MAX;
-            if (kv1>=N||(CAUSAL&&kv1>global_row_a)) s_acc[n*4+1]=-FLT_MAX;
-            if (kv0>=N||(CAUSAL&&kv0>global_row_b)) s_acc[n*4+2]=-FLT_MAX;
-            if (kv1>=N||(CAUSAL&&kv1>global_row_b)) s_acc[n*4+3]=-FLT_MAX;
-            if (global_row_a>=N){s_acc[n*4]=-FLT_MAX;s_acc[n*4+1]=-FLT_MAX;}
-            if (global_row_b>=N){s_acc[n*4+2]=-FLT_MAX;s_acc[n*4+3]=-FLT_MAX;}
             rmax_a=fmaxf(rmax_a,fmaxf(s_acc[n*4],s_acc[n*4+1]));
             rmax_b=fmaxf(rmax_b,fmaxf(s_acc[n*4+2],s_acc[n*4+3]));
         }
