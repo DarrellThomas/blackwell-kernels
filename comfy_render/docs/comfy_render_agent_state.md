@@ -1,50 +1,63 @@
 # Flash Attention — Optimization State (Job #65)
 
-**Last updated:** 2026-04-22
-**Status:** complete (halted — target met)
-**Goal:** Close D=64 non-causal gap vs cuDNN SDPA
+**Last updated:** 2026-10-14
+**Status:** complete (halted — target met: non-causal geomean >= 1.00x vs real cuDNN)
+**Reference:** cuDNN 9.15.1 via `SDPBackend.CUDNN_ATTENTION` (forced; FA2 shown as 2nd column).
+Everything before 2026-10-14 was measured against FA2 — see reports/2026-10-13-bwk-vs-cudnn-attention.md.
 
 -----
 
-## Final Performance (GPU 1, clean, 5-trial median)
+## Current Performance (bench_comfy_render.py, GPU 1, commit after exp18)
 
-| Config | Custom (ms) | cuDNN (ms) | Ratio |
-|--------|-------------|------------|-------|
-| B4H32 N1024 D64 non-causal (primary) | 0.390 | 0.385 | 0.988x |
-| B1H8 N2048 D64 non-causal | 0.138 | 0.122 | 0.884x |
-| B1H8 N4096 D64 non-causal | 0.513 | 0.443 | 0.865x |
-| B4H32 N1024 D64 causal | 0.234 | 0.250 | 1.077x |
-| B2H16 N512 D128 non-causal | 0.076 | 0.066 | 0.870x |
-| B1H12 N1024 D40 non-causal | 0.068 | 0.078 | 1.147x |
+| Slice | Start of session | Now |
+|---|---|---|
+| Primary B4H32N1024 D64 | 0.98x | 1.08x |
+| Non-causal geomean (7) | 0.867x | 1.007x |
+| Causal geomean (7) | 1.133x | 1.262x |
+| All 14 | 0.991x | 1.127x |
 
------
-
-## Changes Made (exp11)
-
-1. **Dispatch d64<false> for non-causal** (was bc128). Bc=64 with K double-buffer
-   replaces Bc=128 single-buffer. 166→127 regs/thread, 25%→33% occupancy.
-2. **exp2f with LOG2E folded into Q scale.** Direct MUFU.EX2 instead of __expf.
-   Only applied to D=64 kernel (D=128/D=40 unchanged).
-3. **Pipeline restructure.** V+K[next] prefetch before QK^T, softmax before V wait.
-   Gives loads more time to complete under compute.
+Non-causal per config: B4H32N1024 1.08, B1H8N2048 1.01, B1H8N4096 1.01,
+B8H16N4096 0.90, D128 B2H16N512 0.95, D128 B1H8N4096 1.02, D40 B1H12N1024 1.08.
 
 -----
 
-## Remaining Gaps & Root Causes
+## Kept This Session (commits on watchdog/comfy_render/job-65-bwk)
 
-- **Small-batch D=64 NC (0.87-0.88x):** Low SM utilization (256 blocks / 680 max = 38%).
-  Would need split-K or persistent CTAs. Major rewrite.
-- **D=128 NC (0.87x):** Same register/occupancy bottleneck. Could apply exp2f.
-- **Primary D=64 NC (0.988x):** Math pipe throttle at 33% occupancy.
-  Register pressure (127 regs) prevents >4 blocks/SM.
+- **exp11** D64: unrolled branchless tile loads (`cp.async` src-size zfill = 1 instr,
+  hoisted per-thread offsets) + masking only on last-N / causal-diagonal tiles
+  (CTA-uniform branch). Removed ~160 dynamic instr + 64 FSEL per tile. NC 0.867→0.91.
+- **exp12** Same for D128/D40 via generic `load_tile64<DS,DG>`. NC →0.947.
+- **exp17** Split-KV for D64 non-causal when `B*H*ceil(N/64) < 680` CTAs:
+  `flash_attn_mma_d64<false,true>` (blockIdx.z = KV range, fp32 O + log2-sum-exp) +
+  `split_combine_d64`. B1H8N2048/N4096 0.90→1.00x. NC →0.981.
+- **exp18** `empty_like` instead of `zeros_like` for O (drops a memset kernel). NC →1.007.
 
------
+## Discarded (with reasons)
 
-## Dead Ends (This Session)
+- **exp13** ldmatrix.x4 for K/V B-fragments: D64 slower (−5%), D128 +2%. LDSM count isn't the D64 limiter.
+- **exp14** K+V double-buffer, one barrier/tile (32KB smem): occupancy 4→3 CTA/SM cancels barrier saving.
+- **exp15** Br=128 / 8 warps (same per-warp code, 124 regs, 2 CTA/SM): wins only at >=4096 CTAs, loses on small grids.
+- **exp16** L2-aware grid order (QFAST template, q-block fastest when K+V bytes > 96MB L2):
+  +1.5% on bench geomean (below 2% bar) BUT **1.10–1.61x on large shapes**
+  (B4H32N8192 16.6→10.4ms). Root cause: heads-fastest grid makes resident CTAs span every
+  head, so K/V working set blows L2 and streams from DRAM. Must be a template param
+  (runtime arg cost 2–15% on small shapes); unconditional swap hot-spots L2 slices on small grids.
+  Patch: `docs/patches/exp16_l2_grid_order.patch` (against b7bbbdd = exp12; needs a small rebase over exp17 dispatch).
+  **Recommended for ComfyUI high-res workloads** — bench has only one config above L2.
 
-1. **__launch_bounds__(128, 5):** Forced 5 blocks/SM → register spills → 0.91-0.94x. Worse.
-2. **Grid dimension swap (N/Br, B*H):** Destroyed causal performance (load imbalance). Reverted.
-3. **bc128 kernel (Bc=128):** 166 regs, 25% occupancy, single K buffer. Worse than d64<false>.
+## Profiling facts (ncu, B1H8N4096 D64 NC, after exp12)
+
+- Instructions: bwk 54.1M vs cuDNN 56.2M — the 2.7x non-MMA gap from the report is gone.
+- Tensor pipe active 86% vs cuDNN 96%. Barrier stall 25k vs 2.2k; short scoreboard 35k vs 14k.
+- Loop hot path per 64 HMMA: 64 LDSM, ~70 FADD, 34 MUFU, 32 FMUL, 16 F2FP, few int ops.
+
+## Next candidates (not done)
+
+1. Apply exp16 (L2 grid order) — biggest real-world lever for B*H*N*D*4 > 96MB.
+2. Split-KV for D128 (B2H16N512 at 0.95x is under-filled: 256 CTAs, 2 CTA/SM) and causal low-parallelism
+   (B1H1N16384 causal still 0.58x vs FA2 split-KV).
+3. Barrier stall reduction without losing occupancy (named-barrier arrive/wait split).
+4. P-conversion precision to match cuDNN error profile (report §5).
 
 -----
 
