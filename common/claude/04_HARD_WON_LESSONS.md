@@ -307,6 +307,33 @@ managers solve — and we need it for our .so customers.
 
 ---
 
+## Know Your Reference — Read It Before You Race It (2026-10-14)
+
+**The job-65 lesson.** Six months of "x cuDNN" numbers for comfy_render attention
+were measured against PyTorch's default SDPA, which on sm_120 dispatches to its
+built-in FlashAttention-2, not cuDNN. Real cuDNN (`SDPBackend.CUDNN_ATTENTION`
+forced) is up to 28% faster than FA2 on causal shapes. The kernel never changed;
+the bar did. Re-baseline: 0.98x primary, 0.99x geomean, 1.14x causal, 0.86x
+non-causal.
+
+**Rules:**
+1. **Force the reference backend explicitly.** Never benchmark against a library
+   default dispatcher. Print the reference kernel name from `torch.profiler` in
+   the benchmark log so the record shows what you actually raced.
+2. **Read the reference kernel before the first experiment.** We now have Ghidra
+   (`/opt/ghidra`, MCP servers `ghidra` and `ghidra-gui` in Claude Code),
+   `cuobjdump`/`nvdisasm`, and `ncu` per-opcode instruction stats. Recipe in
+   `common/docs/reverse_engineering_reference_kernels.md`. One afternoon of
+   reading told us: identical HMMA count, 2.7x more non-MMA instructions than
+   cuDNN. That number would have redirected a dozen experiments.
+3. **Ghidra reads the host side, ncu reads the GPU side.** Ghidra has no SASS
+   module. cuDNN's sm_120 attention kernel is NVRTC-generated at runtime, so
+   there is no cubin to disassemble at all; ncu is the only window into it.
+4. **Record what the reference does, not how its code is written.** No SASS or
+   template text copied into our source.
+
+---
+
 ## Pre-Flight Checklist (Do This BEFORE Every Experiment)
 
 The #1 failure mode across all projects is occupancy/register pressure (~45 of ~170 total discards). Before implementing any optimization:

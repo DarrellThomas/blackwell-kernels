@@ -42,7 +42,7 @@ common/memory/msearch "<query>" --kernel <type> -k 3
 - [x] MLA Attention forward + backward (with Python bindings)
 
 ### In Development
-- [-] Flash Attention D=64/128/40 (job-65) — HALTED at target: D=64 0.988x cuDNN, D=40 1.17x, D=128 1.05x
+- [-] Flash Attention D=64/128/40 (job-65) — RE-BASELINED 2026-10-14 vs real cuDNN 9.15 (prior numbers were vs PyTorch FA2): primary 0.98x, geomean 0.99x, causal 1.14x, non-causal 0.86x. Report: `comfy_render/reports/2026-10-13-bwk-vs-cudnn-attention.md`
 - [-] Fused GroupNorm+Linear (job-66) — correctness proven, optimizing
 - [x] Quantum Volume QV4/QV8 simulators — 3500x speedup achieved
 
@@ -55,6 +55,7 @@ common/memory/msearch "<query>" --kernel <type> -k 3
 
 ## Next Up
 
+0. **Use Ghidra/cuobjdump/ncu to read the reference kernels before optimizing** — see `common/docs/reverse_engineering_reference_kernels.md`. First target: job-65 non-causal gap (2.7x non-MMA instruction overhead vs cuDNN).
 1. **GroupNorm+Linear optimization** (job-66) — correctness done, memory access + pipeline tuning
 2. **D=64 small-batch gap** (0.87-0.88x) — needs Split-K or persistent CTAs
 3. **Research backlog** — attention tiling techniques, fused GroupNorm playbook
