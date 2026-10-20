@@ -308,23 +308,33 @@ flash_attn_mma_d64(
 }
 
 // Merge S split-KV partials: O = sum_s 2^(lse_s - max) O_s / sum_s 2^(lse_s - max).
-// One warp per row, 2 cols per lane (D=64).
+// Lse is log2-sum-exp. One warp per row, D/32 cols per lane (D=64 or 128).
+template <int D>
 __global__ void __launch_bounds__(256)
-split_combine_d64(const float* __restrict__ Opart, const float* __restrict__ Lse,
-                  __nv_bfloat16* __restrict__ O, const int rows, const int S) {
-    constexpr int D = 64;
+split_combine(const float* __restrict__ Opart, const float* __restrict__ Lse,
+              __nv_bfloat16* __restrict__ O, const int rows, const int S) {
+    constexpr int C = D / 32;
     const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (row >= rows) return;
     float mx = -FLT_MAX;
     for (int z = 0; z < S; z++) mx = fmaxf(mx, Lse[(size_t)z * rows + row]);
-    float wsum = 0.f, o0 = 0.f, o1 = 0.f;
+    float wsum = 0.f, o[C] = {};
     for (int z = 0; z < S; z++) {
         const float w = exp2f(Lse[(size_t)z * rows + row] - mx);
-        const float2 v = *reinterpret_cast<const float2*>(&Opart[((size_t)z * rows + row) * D + lane * 2]);
-        wsum += w; o0 += w * v.x; o1 += w * v.y;
+        const float* src = &Opart[((size_t)z * rows + row) * D + lane * C];
+        wsum += w;
+        if constexpr (C == 4) {
+            const float4 v = *reinterpret_cast<const float4*>(src);
+            o[0] += w * v.x; o[1] += w * v.y; o[2] += w * v.z; o[3] += w * v.w;
+        } else {
+            const float2 v = *reinterpret_cast<const float2*>(src);
+            o[0] += w * v.x; o[1] += w * v.y;
+        }
     }
     const float inv = wsum > 0 ? 1.f / wsum : 0.f;
-    *reinterpret_cast<uint32_t*>(&O[(size_t)row * D + lane * 2]) = pack_bf16_pair(o0 * inv, o1 * inv);
+    #pragma unroll
+    for (int c = 0; c < C; c += 2)
+        *reinterpret_cast<uint32_t*>(&O[(size_t)row * D + lane * C + c]) = pack_bf16_pair(o[c] * inv, o[c + 1] * inv);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -819,14 +829,16 @@ flash_attn_mma_d64_br128(
 // D=128 MMA kernel: pipelined K double-buffer
 // Smem: V[16KB] + K_A[16KB] + K_B[16KB] = 48KB
 // ═══════════════════════════════════════════════════════════════════════
-template <bool CAUSAL, bool QFAST = false>
+// SPLIT: as flash_attn_mma_d64 (Lse stored in log2 units for split_combine).
+template <bool CAUSAL, bool SPLIT = false, bool QFAST = false>
 __global__ void __launch_bounds__(128)
 flash_attn_mma_d128(
     const __nv_bfloat16* __restrict__ Q,
     const __nv_bfloat16* __restrict__ K,
     const __nv_bfloat16* __restrict__ V,
     __nv_bfloat16* __restrict__ O,
-    const int N, const float scale
+    const int N, const float scale,
+    float* __restrict__ Opart = nullptr, float* __restrict__ Lse = nullptr, const int split_tiles = 0
 ) {
     constexpr int Br = 64, Bc = 64, D = 128;
     constexpr int BLOCK = 128, WARP_ROWS = 16;
@@ -892,13 +904,15 @@ flash_attn_mma_d128(
     float m_a = -FLT_MAX, l_a = 0, m_b = -FLT_MAX, l_b = 0;
 
     const int kv_tiles = (N + Bc - 1) / Bc;
-    const int kv_end = CAUSAL ? min(kv_tiles, (q_start + Br + Bc - 1) / Bc) : kv_tiles;
+    const int kv_lim = CAUSAL ? min(kv_tiles, (q_start + Br + Bc - 1) / Bc) : kv_tiles;
+    const int kv_begin = SPLIT ? blockIdx.z * split_tiles : 0;
+    const int kv_end = SPLIT ? min(kv_lim, kv_begin + split_tiles) : kv_lim;
     int k_phase = 0;
 
-    load_tile64<D, D>(static_cast<uint32_t>(__cvta_generic_to_shared(k_smem_a)), K_ptr, N, tid);
+    load_tile64<D, D>(static_cast<uint32_t>(__cvta_generic_to_shared(k_smem_a)), K_ptr + (size_t)kv_begin * Bc * D, N - kv_begin * Bc, tid);
     bk::cp_async_commit(); bk::cp_async_wait_all(); __syncthreads();
 
-    for (int kv_t = 0; kv_t < kv_end; kv_t++) {
+    for (int kv_t = kv_begin; kv_t < kv_end; kv_t++) {
         const int kv_start = kv_t * Bc;
         __nv_bfloat16* k_cur = k_phase ? k_smem_b : k_smem_a;
         const bool has_next = (kv_t + 1 < kv_end);
@@ -993,6 +1007,22 @@ flash_attn_mma_d128(
     }
 
     float inv_a=(l_a>0)?(1.0f/l_a):0.0f, inv_b=(l_b>0)?(1.0f/l_b):0.0f;
+    if constexpr (SPLIT) {
+        const size_t base = (size_t)blockIdx.z * gridDim.x + bh;
+        float* Op = Opart + base * N * D;
+        #pragma unroll
+        for(int n=0;n<PV_N;n++){
+            int col0=n*8+(lane%4)*2;
+            if(global_row_a<N) *reinterpret_cast<float2*>(&Op[global_row_a*D+col0])=make_float2(o_acc[n*4]*inv_a,o_acc[n*4+1]*inv_a);
+            if(global_row_b<N) *reinterpret_cast<float2*>(&Op[global_row_b*D+col0])=make_float2(o_acc[n*4+2]*inv_b,o_acc[n*4+3]*inv_b);
+        }
+        // natural-log domain here: convert to log2 units
+        if ((lane & 3) == 0) {
+            if(global_row_a<N) Lse[base*N+global_row_a] = (l_a>0) ? m_a * LOG2E_F + __log2f(l_a) : -FLT_MAX;
+            if(global_row_b<N) Lse[base*N+global_row_b] = (l_b>0) ? m_b * LOG2E_F + __log2f(l_b) : -FLT_MAX;
+        }
+        return;
+    }
     #pragma unroll
     for(int n=0;n<PV_N;n++){
         int col0=n*8+(lane%4)*2;
@@ -1347,7 +1377,7 @@ torch::Tensor flash_attn_forward(
                 flash_attn_mma_d64<false,true><<<gs,128,sm>>>(d.q,d.k,d.v,d.o,N,sc_log2e,
                     part.data_ptr<float>(), lse.data_ptr<float>(), split_tiles);
                 const int rows = B*H*N;
-                split_combine_d64<<<(rows+7)/8,256>>>(part.data_ptr<float>(), lse.data_ptr<float>(), d.o, rows, S);
+                split_combine<64><<<(rows+7)/8,256>>>(part.data_ptr<float>(), lse.data_ptr<float>(), d.o, rows, S);
             } else {
                 auto fn = q_fast ? flash_attn_mma_d64<false,false,true> : flash_attn_mma_d64<false,false,false>;
                 fn<<<grid,128,sm>>>(d.q,d.k,d.v,d.o,N,sc_log2e,nullptr,nullptr,0);
@@ -1355,10 +1385,36 @@ torch::Tensor flash_attn_forward(
         }
     } else if(D==128){
         int sm = (Br64 + 2*Bc)*D*sizeof(__nv_bfloat16); // 48KB
-        auto fn = causal ? (q_fast ? flash_attn_mma_d128<true,true>  : flash_attn_mma_d128<true,false>)
-                         : (q_fast ? flash_attn_mma_d128<false,true> : flash_attn_mma_d128<false,false>);
-        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
-        fn<<<grid,128,sm>>>(d.q,d.k,d.v,d.o,N,sc);
+        // Split KV to even out the wave tail. One D128 CTA nearly saturates an SM, so
+        // cost ~ ceil(CTAs/170 SMs) x (tiles per CTA + 1 prologue) x (1 + 2% per split
+        // for partials + combine); split only for a >3% modelled win (fit on sweeps).
+        const int ctas = B*H*nq, kv_tiles = (N+Bc-1)/Bc;
+        auto cost = [&](int s) {
+            return (float)((ctas*s + 169) / 170) * ((kv_tiles + s - 1) / s + 1) * (1.f + 0.02f*s);
+        };
+        int S = 1;
+        if (!causal) {
+            float best = 0.97f * cost(1);
+            for (int s = 2; s <= 8 && s*2 <= kv_tiles; s++)
+                if (cost(s) < best) { best = cost(s); S = s; }
+        }
+        if (S >= 2) {
+            const int split_tiles = (kv_tiles + S - 1) / S;
+            S = (kv_tiles + split_tiles - 1) / split_tiles;
+            auto part = torch::empty({S, B*H, N, D}, Q.options().dtype(torch::kFloat32));
+            auto lse = torch::empty({S, B*H, N}, Q.options().dtype(torch::kFloat32));
+            auto fn = flash_attn_mma_d128<false,true,false>;
+            cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+            dim3 gs(B*H, nq, S);
+            fn<<<gs,128,sm>>>(d.q,d.k,d.v,d.o,N,sc, part.data_ptr<float>(), lse.data_ptr<float>(), split_tiles);
+            const int rows = B*H*N;
+            split_combine<128><<<(rows+7)/8,256>>>(part.data_ptr<float>(), lse.data_ptr<float>(), d.o, rows, S);
+        } else {
+            auto fn = causal ? (q_fast ? flash_attn_mma_d128<true,false,true>  : flash_attn_mma_d128<true,false,false>)
+                             : (q_fast ? flash_attn_mma_d128<false,false,true> : flash_attn_mma_d128<false,false,false>);
+            cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+            fn<<<grid,128,sm>>>(d.q,d.k,d.v,d.o,N,sc,nullptr,nullptr,0);
+        }
     } else {
         constexpr int DP = 64; // D_PAD for D=40
         int sm = (Br64 + 2*Bc)*DP*sizeof(__nv_bfloat16); // 24KB
