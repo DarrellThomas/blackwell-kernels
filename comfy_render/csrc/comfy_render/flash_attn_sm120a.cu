@@ -80,7 +80,7 @@ __device__ __forceinline__ void load_tile64(
 
 // SPLIT: blockIdx.z takes KV tiles [z*split_tiles, (z+1)*split_tiles) and writes
 // normalized fp32 O + log2-sum-exp to Opart/Lse for split_combine_d64.
-template <bool CAUSAL, bool SPLIT = false>
+template <bool CAUSAL, bool SPLIT = false, bool QFAST = false>
 __global__ void __launch_bounds__(128)
 flash_attn_mma_d64(
     const __nv_bfloat16* __restrict__ Q,
@@ -95,8 +95,10 @@ flash_attn_mma_d64(
     constexpr int K_STEPS = 4, N_TILES = 8, ACC = 32;
     constexpr int TILE_CHUNKS = Bc * (D / 8);
 
-    const int bh = blockIdx.x;
-    const int q_start = blockIdx.y * Br;
+    // QFAST: q-block is the fast grid dim so co-resident CTAs share one head's K/V
+    // in L2 (used when total K/V exceeds L2; otherwise heads-fastest spreads L2 slices)
+    const int bh = QFAST ? blockIdx.y : blockIdx.x;
+    const int q_start = (QFAST ? blockIdx.x : blockIdx.y) * Br;
     if (q_start >= N) return;
 
     const int tid = threadIdx.x, warp_id = tid / WARP_SIZE, lane = tid % WARP_SIZE;
@@ -817,7 +819,7 @@ flash_attn_mma_d64_br128(
 // D=128 MMA kernel: pipelined K double-buffer
 // Smem: V[16KB] + K_A[16KB] + K_B[16KB] = 48KB
 // ═══════════════════════════════════════════════════════════════════════
-template <bool CAUSAL>
+template <bool CAUSAL, bool QFAST = false>
 __global__ void __launch_bounds__(128)
 flash_attn_mma_d128(
     const __nv_bfloat16* __restrict__ Q,
@@ -832,8 +834,10 @@ flash_attn_mma_d128(
     constexpr int PV_K = 4, PV_N = 16, O_ACC = 64;
     constexpr int TILE_CHUNKS = Bc * (D / 8);
 
-    const int bh = blockIdx.x;
-    const int q_start = blockIdx.y * Br;
+    // QFAST: q-block is the fast grid dim so co-resident CTAs share one head's K/V
+    // in L2 (used when total K/V exceeds L2; otherwise heads-fastest spreads L2 slices)
+    const int bh = QFAST ? blockIdx.y : blockIdx.x;
+    const int q_start = (QFAST ? blockIdx.x : blockIdx.y) * Br;
     if (q_start >= N) return;
 
     const int tid = threadIdx.x, warp_id = tid / WARP_SIZE, lane = tid % WARP_SIZE;
@@ -1009,7 +1013,7 @@ flash_attn_mma_d128(
 // and stores only cols 0-39.
 // Smem: Q/V[8KB] + K_A[8KB] + K_B[8KB] = 24KB
 // ═══════════════════════════════════════════════════════════════════════
-template <bool CAUSAL>
+template <bool CAUSAL, bool QFAST = false>
 __global__ void __launch_bounds__(128)
 flash_attn_mma_d40(
     const __nv_bfloat16* __restrict__ Q,
@@ -1029,8 +1033,10 @@ flash_attn_mma_d40(
     constexpr int O_ACC = PV_N * 4;    // 32
     constexpr int TILE_CHUNKS = Bc * (DP / 8); // 512
 
-    const int bh = blockIdx.x;
-    const int q_start = blockIdx.y * Br;
+    // QFAST: q-block is the fast grid dim so co-resident CTAs share one head's K/V
+    // in L2 (used when total K/V exceeds L2; otherwise heads-fastest spreads L2 slices)
+    const int bh = QFAST ? blockIdx.y : blockIdx.x;
+    const int q_start = (QFAST ? blockIdx.x : blockIdx.y) * Br;
     if (q_start >= N) return;
 
     const int tid = threadIdx.x, warp_id = tid / WARP_SIZE, lane = tid % WARP_SIZE;
@@ -1316,11 +1322,18 @@ torch::Tensor flash_attn_forward(
 
     constexpr int Br64=64, Br128=128, Bc=64;
 
+    // When total K/V exceeds L2, make the q-block the fast grid dim (QFAST) so
+    // co-resident CTAs stream the same head's K/V instead of thrashing L2.
+    constexpr size_t L2_BYTES = 96u << 20;  // RTX 5090
+    const bool q_fast = (size_t)B*H*N*D*2*sizeof(__nv_bfloat16) > L2_BYTES && B*H <= 65535;
+    const int nq = (N+Br64-1)/Br64;
+    const dim3 grid = q_fast ? dim3(nq, B*H) : dim3(B*H, nq);
+
     if(D==64){
-        dim3 grid(B*H, (N+Br64-1)/Br64);
         int sm = (Br64 + 2*Bc)*D*sizeof(__nv_bfloat16); // 24KB
         if (causal) {
-            flash_attn_mma_d64<true><<<grid,128,sm>>>(d.q,d.k,d.v,d.o,N,sc_log2e);
+            auto fn = q_fast ? flash_attn_mma_d64<true,false,true> : flash_attn_mma_d64<true,false,false>;
+            fn<<<grid,128,sm>>>(d.q,d.k,d.v,d.o,N,sc_log2e,nullptr,nullptr,0);
         } else {
             // Split KV when the grid under-fills the GPU (680 = 170 SMs x 4 CTAs)
             const int ctas = B*H*((N+Br64-1)/Br64), kv_tiles = (N+Bc-1)/Bc;
@@ -1336,20 +1349,21 @@ torch::Tensor flash_attn_forward(
                 const int rows = B*H*N;
                 split_combine_d64<<<(rows+7)/8,256>>>(part.data_ptr<float>(), lse.data_ptr<float>(), d.o, rows, S);
             } else {
-                flash_attn_mma_d64<false><<<grid,128,sm>>>(d.q,d.k,d.v,d.o,N,sc_log2e);
+                auto fn = q_fast ? flash_attn_mma_d64<false,false,true> : flash_attn_mma_d64<false,false,false>;
+                fn<<<grid,128,sm>>>(d.q,d.k,d.v,d.o,N,sc_log2e,nullptr,nullptr,0);
             }
         }
     } else if(D==128){
-        dim3 grid(B*H, (N+Br64-1)/Br64);
         int sm = (Br64 + 2*Bc)*D*sizeof(__nv_bfloat16); // 48KB
-        auto fn = causal ? flash_attn_mma_d128<true> : flash_attn_mma_d128<false>;
+        auto fn = causal ? (q_fast ? flash_attn_mma_d128<true,true>  : flash_attn_mma_d128<true,false>)
+                         : (q_fast ? flash_attn_mma_d128<false,true> : flash_attn_mma_d128<false,false>);
         cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
         fn<<<grid,128,sm>>>(d.q,d.k,d.v,d.o,N,sc);
     } else {
         constexpr int DP = 64; // D_PAD for D=40
-        dim3 grid(B*H, (N+Br64-1)/Br64);
         int sm = (Br64 + 2*Bc)*DP*sizeof(__nv_bfloat16); // 24KB
-        auto fn = causal ? flash_attn_mma_d40<true> : flash_attn_mma_d40<false>;
+        auto fn = causal ? (q_fast ? flash_attn_mma_d40<true,true>  : flash_attn_mma_d40<true,false>)
+                         : (q_fast ? flash_attn_mma_d40<false,true> : flash_attn_mma_d40<false,false>);
         fn<<<grid,128,sm>>>(d.q,d.k,d.v,d.o,N,sc);
     }
     return O;
