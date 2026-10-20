@@ -1,23 +1,23 @@
 # Flash Attention — Optimization State (Job #65)
 
-**Last updated:** 2026-10-14
-**Status:** complete (halted — target met: non-causal geomean >= 1.00x vs real cuDNN)
+**Last updated:** 2026-10-20
+**Status:** complete (halted — target met; exp19/exp20 follow-ups applied on user request 2026-10-20)
 **Reference:** cuDNN 9.15.1 via `SDPBackend.CUDNN_ATTENTION` (forced; FA2 shown as 2nd column).
 Everything before 2026-10-14 was measured against FA2 — see reports/2026-10-13-bwk-vs-cudnn-attention.md.
 
 -----
 
-## Current Performance (bench_comfy_render.py, GPU 1, commit after exp18)
+## Current Performance (bench_comfy_render.py, GPU 1, commit after exp20)
 
 | Slice | Start of session | Now |
 |---|---|---|
 | Primary B4H32N1024 D64 | 0.98x | 1.08x |
-| Non-causal geomean (7) | 0.867x | 1.007x |
-| Causal geomean (7) | 1.133x | 1.262x |
-| All 14 | 0.991x | 1.127x |
+| Non-causal geomean (7) | 0.867x | 1.030x |
+| Causal geomean (7) | 1.133x | 1.263–1.289x |
+| All 14 | 0.991x | 1.140x |
 
-Non-causal per config: B4H32N1024 1.08, B1H8N2048 1.01, B1H8N4096 1.01,
-B8H16N4096 0.90, D128 B2H16N512 0.95, D128 B1H8N4096 1.02, D40 B1H12N1024 1.08.
+Non-causal per config: B4H32N1024 1.08, B1H8N2048 1.02, B1H8N4096 1.01,
+B8H16N4096 1.00, D128 B2H16N512 0.96, D128 B1H8N4096 1.09, D40 B1H12N1024 1.08.
 
 -----
 
@@ -31,6 +31,18 @@ B8H16N4096 0.90, D128 B2H16N512 0.95, D128 B1H8N4096 1.02, D40 B1H12N1024 1.08.
   `flash_attn_mma_d64<false,true>` (blockIdx.z = KV range, fp32 O + log2-sum-exp) +
   `split_combine_d64`. B1H8N2048/N4096 0.90→1.00x. NC →0.981.
 - **exp18** `empty_like` instead of `zeros_like` for O (drops a memset kernel). NC →1.007.
+- **exp19** exp16 L2 grid order rebased over split-KV (QFAST is the 3rd template param on D64,
+  2nd on D40; split path keeps heads-fastest). NC →1.023, B8H16N4096 0.90→1.00x.
+  Below the 2% bar on bench; applied on user request for the high-res workloads.
+- **exp20** Split-KV for D128 non-causal (`flash_attn_mma_d128<CAUSAL,SPLIT,QFAST>`,
+  combine generalized to `split_combine<D>`; D128 runs in natural-log domain so LSE is
+  stored as `m*log2e + log2(l)`). Key finding: one D128 CTA (206 regs, 2 CTA/SM) nearly
+  saturates an SM — 128 CTAs and 256 CTAs give the same TFLOPS — so the win is wave-tail
+  balancing, not under-fill. S picked by cost model
+  `ceil(CTAs*S/170) * (ceil(tiles/S)+1) * (1+0.02S)`, split only for >3% modelled gain.
+  The naive "fill 340 slots" rule regressed B2H16N512 0.95→0.81x. Isolated: B1H8N4096
+  466→394us (S=4), B1H8N2048 121→109us (S=3), the other 5 sweep shapes unchanged.
+  NC →1.030 (+0.7%, below the 2% bar; applied on user request).
 
 ## Discarded (with reasons)
 
@@ -42,8 +54,7 @@ B8H16N4096 0.90, D128 B2H16N512 0.95, D128 B1H8N4096 1.02, D40 B1H12N1024 1.08.
   (B4H32N8192 16.6→10.4ms). Root cause: heads-fastest grid makes resident CTAs span every
   head, so K/V working set blows L2 and streams from DRAM. Must be a template param
   (runtime arg cost 2–15% on small shapes); unconditional swap hot-spots L2 slices on small grids.
-  Patch: `docs/patches/exp16_l2_grid_order.patch` (against b7bbbdd = exp12; needs a small rebase over exp17 dispatch).
-  **Recommended for ComfyUI high-res workloads** — bench has only one config above L2.
+  Patch: `docs/patches/exp16_l2_grid_order.patch` (historical; now applied as exp19).
 
 ## Profiling facts (ncu, B1H8N4096 D64 NC, after exp12)
 
@@ -53,9 +64,10 @@ B8H16N4096 0.90, D128 B2H16N512 0.95, D128 B1H8N4096 1.02, D40 B1H12N1024 1.08.
 
 ## Next candidates (not done)
 
-1. Apply exp16 (L2 grid order) — biggest real-world lever for B*H*N*D*4 > 96MB.
-2. Split-KV for D128 (B2H16N512 at 0.95x is under-filled: 256 CTAs, 2 CTA/SM) and causal low-parallelism
-   (B1H1N16384 causal still 0.58x vs FA2 split-KV).
+1. D128 B2H16N512 (0.96x): split can't help (256 CTAs x 8 tiles, already 1 wave). Needs a cheaper
+   prologue/epilogue or a smaller register footprint for 3 CTA/SM.
+2. Split-KV for causal low-parallelism (B1H1N16384 causal still 0.58x vs FA2 split-KV).
+   The D128 wave-tail cost model may also pick better S for D64 than the current fill-680 rule.
 3. Barrier stall reduction without losing occupancy (named-barrier arrive/wait split).
 4. P-conversion precision to match cuDNN error profile (report §5).
 
