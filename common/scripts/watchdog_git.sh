@@ -35,7 +35,7 @@ refresh_worker_packet() {
     fi
 
     if ! "${build_cmd[@]}" >/dev/null; then
-        log_watchdog attention "$worker" "failed to refresh job packet at $packet_path"
+        log_watchdog attention "$worker" "failed to refresh job packet at $packet_path" >&2
         return 1
     fi
 
@@ -141,7 +141,7 @@ prepare_worker_workspace() {
                 return 0
             fi
             if git -C "$worktree_path" status --porcelain | grep -v '^?? ' | grep -q .; then
-                log_watchdog attention "$worker" "dedicated worktree $worktree_path has modified tracked files; refusing automatic reset"
+                log_watchdog attention "$worker" "dedicated worktree $worktree_path has modified tracked files; refusing automatic reset" >&2
                 refresh_worker_packet "$worker" "$worktree_path" "$repo_top" "$current_branch" >/dev/null 2>&1 || true
                 printf '%s\n' "$worktree_path"
                 return 0
@@ -158,7 +158,7 @@ prepare_worker_workspace() {
         git -C "$repo_top" worktree add -b "$branch" "$worktree_path" HEAD >/dev/null
     fi
 
-    log_watchdog git "$worker" "workspace=$worktree_path repo=$repo_top branch=$branch job=${job_id:-idle}"
+    log_watchdog git "$worker" "workspace=$worktree_path repo=$repo_top branch=$branch job=${job_id:-idle}" >&2
     refresh_worker_packet "$worker" "$worktree_path" "$repo_top" "$branch" >/dev/null 2>&1 || true
     printf '%s\n' "$worktree_path"
 }
@@ -170,7 +170,7 @@ reset_worker_workspace() {
     if [[ -e "$worktree_path" ]]; then
         if git -C "$worktree_path" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
             if git -C "$worktree_path" status --porcelain | grep -v '^?? ' | grep -q .; then
-                log_watchdog attention "$worker" "cannot reset worktree with modified tracked files $worktree_path"
+                log_watchdog attention "$worker" "cannot reset worktree with modified tracked files $worktree_path" >&2
                 printf '%s\n' "$worktree_path"
                 return 1
             fi
