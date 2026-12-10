@@ -81,7 +81,10 @@ LOOPS=(
     "mla_attention|mla_attention||@active-prompt:mla_attention|claude --model opus --dangerously-skip-permissions|$REPO_ROOT/attention"
     "linalg|linalg||@active-prompt:linalg|claude --model opus --dangerously-skip-permissions|$REPO_ROOT/linalg"
     "numerical|numerical||@active-prompt:numerical|claude --model opus --dangerously-skip-permissions|$REPO_ROOT/numerical"
-    "octave-gpu|octave-gpu||@active-prompt:octave-gpu|claude --model opus --dangerously-skip-permissions|$REPO_ROOT/octave-gpu"
+    # octave-gpu is off until its repo is trusted in Claude Code: run `claude` once in
+    # /data/src/bwk/octave-gpu and accept the folder-trust prompt, then uncomment
+    # (and the matching line in worker_lanes.conf).
+    # "octave-gpu|octave-gpu||@active-prompt:octave-gpu|claude --model opus --dangerously-skip-permissions|$REPO_ROOT/octave-gpu"
 )
 
 # Staff loops

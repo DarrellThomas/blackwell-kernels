@@ -76,6 +76,21 @@ try:
     ).strip()
 except Exception:
     repo_top = project_dir
+# If the job resolved into a watchdog worktree, anchor on the repo's primary
+# checkout instead. Otherwise the worktree is treated as its own repo, the
+# expected branch name changes, and the worktree gets removed under the worker.
+wt_root = os.environ.get('WATCHDOG_WORKTREE_ROOT') or os.path.join(os.environ.get('REPO_ROOT', ''), 'data', 'watchdog-worktrees')
+if repo_top and wt_root and os.path.realpath(repo_top).startswith(os.path.realpath(wt_root) + os.sep):
+    try:
+        common = subprocess.check_output(
+            ['git', '-C', repo_top, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if common and Path(common).name.startswith('.git'):
+            repo_top = str(Path(common).parent)
+    except Exception:
+        pass
 repo_name = Path(repo_top).name if repo_top else Path(project_dir).name
 print(job['id'] if job else '')
 print((job or {}).get('state', ''))
