@@ -213,6 +213,7 @@ KERNEL_WORKTREE_MAP = {
     "numerical": ("numerical", "numerical"),
     "spmv": ("spmv", "spmv"),
     "attention": ("main", "attention"),
+    "mla_attention": ("attention", "attention"),
     "cuquantum": ("cuquantum", "cuquantum"),
     "rmsnorm": ("rmsnorm", "rmsnorm"),
     "dotproduct": ("dotproduct", "dotproduct"),
