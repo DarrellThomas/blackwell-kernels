@@ -81,7 +81,8 @@ def lint_file(filepath: str) -> list[dict]:
         # ============================================================
         if "cp.async" in stripped and "wait" not in stripped and "commit" not in stripped:
             cp_async_count += 1
-        if "cp.async.wait" in stripped or "wait_group" in stripped:
+        if ("cp.async.wait" in stripped or "wait_group" in stripped
+                or "cp_async_wait" in stripped):  # bk:: helpers in cp_async.cuh
             wait_group_count += 1
 
         # ============================================================

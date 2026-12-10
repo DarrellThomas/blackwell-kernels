@@ -1425,8 +1425,25 @@ torch::Tensor flash_attn_forward(
     return O;
 }
 
+// Forward declarations: GroupNorm + Linear (group_norm_linear_sm120a.cu)
+torch::Tensor group_norm_forward(
+    torch::Tensor X, torch::Tensor gamma, torch::Tensor beta,
+    int64_t groups, double eps);
+torch::Tensor fused_group_norm_linear_forward(
+    torch::Tensor X, torch::Tensor weight,
+    torch::Tensor gamma, torch::Tensor beta,
+    torch::Tensor linear_bias, int64_t groups);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("flash_attn_forward", &flash_attn_forward,
           "Flash Attention forward (sm_120a)",
           py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("causal")=false);
+    m.def("group_norm_forward", &group_norm_forward,
+          "GroupNorm forward (sm_120a)",
+          py::arg("X"), py::arg("gamma"), py::arg("beta"),
+          py::arg("groups"), py::arg("eps")=1e-5);
+    m.def("fused_group_norm_linear_forward", &fused_group_norm_linear_forward,
+          "GroupNorm + Linear forward (sm_120a)",
+          py::arg("X"), py::arg("weight"), py::arg("gamma"), py::arg("beta"),
+          py::arg("linear_bias"), py::arg("groups"));
 }
