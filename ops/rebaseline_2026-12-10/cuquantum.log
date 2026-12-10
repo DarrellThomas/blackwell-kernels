@@ -1,0 +1,194 @@
+cuQuantum Gate Application Benchmark - NVIDIA GeForce RTX 5090
+Peak DRAM BW: 1792 GB/s (theoretical)
+Warmup: 50, Timed: 200 iterations
+
+primary_custom_ms: 0.0036
+primary_vs_ref: 26.95x
+
+Config                         Qubits   Custom (us)   PyTorch (us)   Speedup    BW (GB/s)    BW %
+────────────────────────────────────────────────────────────────────────────────────────────────────
+Q=18 t=0 (contiguous)          18       2.0           97.2           49.69     x 2144.2       119.7%
+Q=18 t=9 (mid)                 18       1.8           97.2           53.47     x 2308.2       128.8%
+Q=18 t=17 (max stride)         18       1.8           98.2           53.99     x 2305.6       128.7%
+Q=20 t=0 (contiguous)          20       3.5           97.7           27.57     x 4733.3       264.1%
+Q=20 t=5 (low)                 20       3.6           97.4           27.04     x 4657.9       259.9%
+Q=20 t=10 (PRIMARY)            20       3.6           97.9           27.53     x 4715.2       263.1%
+Q=20 t=15 (high)               20       3.6           98.4           27.14     x 4629.1       258.3%
+Q=20 t=19 (max stride)         20       3.6           98.4           27.57     x 4700.9       262.3%
+Q=22 t=0 (contiguous)          22       11.6          318.7          27.42     x 5774.3       322.2%
+Q=22 t=11 (mid)                22       11.6          269.7          23.29     x 5794.7       323.4%
+Q=22 t=21 (max stride)         22       11.6          269.1          23.20     x 5785.9       322.9%
+Q=24 t=0 (contiguous)          24       175.8         2252.6         12.82     x 1527.2       85.2%
+Q=24 t=12 (mid)                24       175.6         1843.6         10.50     x 1528.7       85.3%
+Q=24 t=23 (max stride)         24       176.2         1840.3         10.44     x 1523.4       85.0%
+
+================================================================================
+Phase 2: Circuit Execution Benchmark (CUDA Graph + Fused + Sequential)
+================================================================================
+
+Config                              N    Graph (us)   Seq (us)     Graph speedup  us/gate (graph)
+───────────────────────────────────────────────────────────────────────────────────────────────
+2-gate: t=5,10                      2    8.2          7.1          0.86          x 4.11
+4-gate: t=0,5,10,15                 4    14.8         14.3         0.96          x 3.70
+4-gate chain: t=8,9,10,11           4    14.8         14.6         0.98          x 3.70
+6-gate: t=0,3,7,10,13,17            6    22.5         22.3         0.99          x 3.75
+10-gate: even qubits                10   36.9         36.8         1.00          x 3.69
+20-gate: all qubits                 20   71.7         72.3         1.01          x 3.58
+
+graph_4gate_us: 16.3
+graph_4gate_per_gate_us: 4.08
+
+100-gate circuit: graph=350.1 us, seq=355.8 us, speedup=1.02x, 3.50 us/gate
+
+================================================================================
+Phase 2: Q=24 Fused Tiled Benchmark (state > L2, tiling should help)
+================================================================================
+
+Config                                        N    Fused (us)   Seq (us)     Speedup    Graph (us)  
+─────────────────────────────────────────────────────────────────────────────────────────────────────────
+3-gate: t=0,5,10 (max_t=10, 16K tiles)        3    184.7        527.3        2.85      x 527.5       
+4-gate: t=0,5,10,12 (max_t=12, 2K tiles)      4    294.9        702.3        2.38      x 702.8       
+3-gate: t=3,7,11 (max_t=11, 4K tiles)         3    194.6        527.5        2.71      x 527.1       
+4-gate: t=0,3,7,10 (max_t=10, 16K tiles)      4    184.5        703.0        3.81      x 702.9       
+
+================================================================================
+Phase 3: Two-Qubit Gate Benchmark
+================================================================================
+
+2q_primary_custom_us: 4.4
+2q_primary_ref_us: 207.9
+2q_primary_vs_ref: 47.24x
+
+Config                              Custom (us)   PyTorch (us)   Speedup    vs 1Q (us)
+─────────────────────────────────────────────────────────────────────────────────────
+Q=20 q0=0 q1=1 (adjacent)           5.8           208.7          35.96     x 3.8
+Q=20 q0=0 q1=10 (low+mid)           4.9           228.7          46.41     x 3.6
+Q=20 q0=5 q1=10 (PRIMARY)           5.0           209.9          42.04     x 3.6
+Q=20 q0=0 q1=19 (max stride)        5.0           209.1          42.24     x 3.6
+Q=20 q0=18 q1=19 (high-high)        5.0           208.4          42.09     x 3.5
+Q=22 q0=5 q1=11                     15.7          256.8          16.41     x 11.6
+Q=24 q0=5 q1=12 (streaming)         175.5         1712.6         9.76      x 175.7
+
+================================================================================
+Phase 4: Diagonal Gate Benchmark
+================================================================================
+
+diag_primary_custom_us: 3.6
+diag_primary_ref_us: 125.6
+diag_primary_vs_ref: 35.00x
+
+diag_vs_general: 3.6 us vs 3.5 us (1.03x)
+
+Config                         Custom (us)   PyTorch (us)   Speedup    vs general
+────────────────────────────────────────────────────────────────────────────────
+Q=20 t=0 (contiguous)          3.6           125.5          35.01     x 1.03x
+Q=20 t=5 (low)                 3.6           125.9          35.15     x 1.01x
+Q=20 t=10 (PRIMARY)            3.6           125.7          35.09     x 1.03x
+Q=20 t=19 (max stride)         3.6           125.5          35.14     x 1.03x
+Q=22 t=11                      11.4          253.0          22.26     x 0.98x
+Q=24 t=12 (streaming)          175.4         1410.3         8.04      x 1.00x
+
+CZ diag 2Q Q=20 q0=5 q1=10: 3.7 us
+
+================================================================================
+Phase 5: Measurement & Sampling Benchmark
+================================================================================
+
+measure_qubit_primary_custom_us: 23.0
+measure_qubit_primary_ref_us: 111.9
+measure_qubit_primary_vs_ref: 4.86x
+
+Config                    Custom (us)   PyTorch (us)   Speedup
+─────────────────────────────────────────────────────────────────
+Q=18 t=9                  14.3          110.3          7.69x
+Q=20 t=0                  23.0          111.5          4.84x
+Q=20 t=10 (PRIMARY)       23.5          110.8          4.72x
+Q=20 t=19                 22.8          110.5          4.84x
+Q=22 t=11                 38.7          224.4          5.80x
+Q=24 t=12 (streaming)     319.9         1565.3         4.89x
+
+Config                    measure_probs (us)     torch |z|^2 (us)
+─────────────────────────────────────────────────────────────────
+Q=20                      2.8                    15.1
+Q=22                      6.8                    25.8
+Q=24                      115.8                  357.3
+
+Config                              sample (us)    torch.multinomial (us)
+──────────────────────────────────────────────────────────────────────
+Q=20 n_shots=100                    14.8           340.5  (22.95x)
+Q=20 n_shots=1000                   16.4           356.6  (21.71x)
+Q=20 n_shots=10000                  16.5           356.7  (21.63x)
+
+measure_qubit_custom_ms: 0.0239
+measure_qubit_vs_ref: 5.21x
+
+================================================================================
+Phase 6: Expectation Values (Pauli Strings)
+================================================================================
+
+exp_z_primary_custom_us: 18.9
+exp_z_primary_ref_us: 121.9
+exp_z_primary_vs_ref: 6.45x
+
+Config                              Custom (us)   PyTorch (us)   Speedup
+──────────────────────────────────────────────────────────────────────
+Q=18 Z on q=9                       8.6           122.6          14.20x
+Q=20 Z on q=10                      18.7          124.3          6.66x
+Q=20 Z on q=0,5,10 (PRIMARY)        18.7          124.4          6.64x
+Q=20 all-Z                          18.8          121.2          6.44x
+Q=22 Z on q=11                      18.9          333.6          17.65x
+Q=24 Z on q=12 (streaming)          93.4          3340.0         35.76x
+
+expectation_pauli (X and Y):
+Config                                   Custom (us)   Speedup
+─────────────────────────────────────────────────────────────────
+Q=20 X on q=10                           10.7          (ref n/a — X/Y PyTorch is complex)
+Q=20 Y on q=10                           10.8          (ref n/a — X/Y PyTorch is complex)
+
+expectation_z_custom_ms: 0.0189
+expectation_z_vs_ref: 6.45x
+
+================================================================================
+Phase 7: Multi-Controlled Gates Benchmark
+================================================================================
+
+toffoli_primary_custom_us: 5.1
+toffoli_primary_ref_us: 142.0
+toffoli_primary_vs_ref: 27.78x
+
+Config                                             Custom (us)   PyTorch (us)   Speedup
+─────────────────────────────────────────────────────────────────────────────────────
+Q=20 Toffoli c=[5,10] t=15 (PRIMARY)               5.1           143.1          28.32x
+Q=20 Toffoli c=[0,1] t=2 (adjacent)                6.1           142.9          23.54x
+Q=20 Toffoli c=[0,19] t=10 (max stride)            5.1           144.8          28.64x
+Q=20 3-ctrl gate c=[5,10,15] t=19                  5.2           143.5          27.83x
+Q=22 Toffoli c=[5,11] t=17                         11.9          192.5          16.19x
+Q=24 Toffoli c=[5,12] t=18 (streaming)             44.6          1033.2         23.18x
+Q=20 single-ctrl (CNOT equiv)                      6.6           143.6          21.91x
+
+Comparison: single-gate=3.5us, toffoli=5.1us (toffoli traffic = 1/4 of single-gate)
+
+mcgate_custom_ms: 0.0051
+mcgate_vs_ref: 27.78x
+
+================================================================================
+Phase 8: Batched Simulation Benchmark
+================================================================================
+
+batched_primary_custom_us: 22.3
+batched_primary_seq_us: 29.4
+batched_primary_vs_seq: 1.32x
+
+Config                         Batched (us)    Seq (us)      Speedup    us/state
+─────────────────────────────────────────────────────────────────────────────────────
+N=1  Q=20 t=10                 3.6             3.6           0.99      x 3.58
+N=4  Q=20 t=10                 11.6            14.1          1.22      x 2.90
+N=8  Q=20 t=10 (PRIMARY)       22.3            29.7          1.33      x 2.79
+N=16 Q=20 t=10                 175.9           171.1         0.97      x 10.99
+N=32 Q=20 t=10                 351.2           342.8         0.98      x 10.98
+N=64 Q=20 t=10                 704.6           683.1         0.97      x 11.01
+N=128 Q=20 t=10                1408.1          1367.0        0.97      x 11.00
+
+batched_custom_ms: 0.0232
+batched_vs_ref: 1.23x
+exit=0

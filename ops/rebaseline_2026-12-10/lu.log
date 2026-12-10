@@ -1,0 +1,11 @@
+FP64 LU Factorization Benchmark (dgetrf) — NVIDIA GeForce RTX 5090
+dtype: torch.float64, warmup: 5, timed: 10
+
+N        cuSOLVER (ms)   inline DGEMM (ms)    speedup   shipped DGEMM (ms)   speedup   shipped+blkTRSM (ms) speedup   
+------------------------------------------------------------------------------------------------------------------------
+4096     45.343          38.701               1.17      x39.783               1.14      x40.671               1.11      x
+8192     258.971         237.515              1.09      x238.370              1.09      x238.826              1.08      x
+
+primary_custom_ms: 38.701
+primary_vs_ref: 1.17x
+exit=0

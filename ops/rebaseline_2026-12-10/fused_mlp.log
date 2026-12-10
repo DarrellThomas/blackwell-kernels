@@ -1,0 +1,10 @@
+Fused MLP — Benchmarks (v1=BF16 epilogue-fused, fp8=FP8 MMA)
+========================================================================================================================
+  Small square               M=  256 D= 256 D_ff= 1024  baseline=0.019ms  v1=0.011ms (1.71x)  fp8=0.011ms (1.73x)  fp8/v1=1.01x
+  GPT-2 scale                M= 2048 D= 768 D_ff= 3072  baseline=0.140ms  v1=0.131ms (1.06x)  fp8=0.127ms (1.10x)  fp8/v1=1.04x
+primary_custom_ms: 0.131
+primary_vs_ref: 1.06x
+  GPT-2 large batch          M= 4096 D= 768 D_ff= 3072  baseline=0.274ms  v1=0.235ms (1.16x)  fp8=0.225ms (1.22x)  fp8/v1=1.04x
+  LLaMA 7B scale             M= 2048 D=4096 D_ff=11008  baseline=1.988ms  v1=1.929ms (1.03x)  fp8=1.861ms (1.07x)  fp8/v1=1.04x
+========================================================================================================================
+exit=0

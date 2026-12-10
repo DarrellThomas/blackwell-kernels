@@ -1,0 +1,18 @@
+RMSNorm Benchmark — NVIDIA GeForce RTX 5090
+Peak DRAM BW: 1792 GB/s (theoretical)
+Warmup: 50, Timed: 1000 iterations
+
+primary_custom_ms: 0.0043
+primary_vs_ref: 1.17x
+
+Config               Rows    D      Custom (us)   PyTorch (us)   Speedup    BW (GB/s)    BW %
+────────────────────────────────────────────────────────────────────────────────────────────────────
+GPT-2                2048    768    4.3           5.0            1.17      x 2209.4       123.3%
+LLaMA-7B             2048    4096   8.0           9.4            1.18      x 6303.1       351.7%
+LLaMA-13B            2048    5120   10.3          11.9           1.16      x 6119.1       341.5%
+LLaMA-70B            2048    8192   15.1          18.4           1.22      x 6664.7       371.9%
+LLaMA-7B 4k          4096    4096   13.8          16.1           1.16      x 7293.2       407.0%
+GPT-2 1k             1024    768    4.4           5.1            1.16      x 1080.1       60.3%
+LLaMA-7B 8k          8192    4096   74.2          74.2           1.00      x 2711.7       151.3%
+LLaMA-7B 16k         16384   4096   174.9         174.3          1.00      x 2302.1       128.5%
+exit=0

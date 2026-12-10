@@ -1,0 +1,22 @@
+/home/darrell/.local/lib/python3.12/site-packages/torch/autograd/graph.py:865: UserWarning: Attempting to run cuBLAS, but there was no current CUDA context! Attempting to set the primary context... (Triggered internally at /pytorch/aten/src/ATen/cuda/CublasHandlePool.cpp:330.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+Benchmarking chess-training backward kernels on NVIDIA GeForce RTX 5090
+================================================================================
+
+--- mlp_bwd (B=16384, D=512, D_ff=2048) ---
+  ref (autograd): 1.635 ms
+  custom: 0.873 ms
+  vs_ref: 1.87x
+primary_custom_ms: 0.873
+primary_vs_ref: 1.87x
+
+--- conv2d_bwd (B=16384, C=128, 8x8) ---
+  ref (autograd/cuDNN): 6.788 ms
+  custom: 4.067 ms
+  vs_ref: 1.67x
+
+--- mdn_loss_bwd (B=256, T=60, K=5, D=256) [FP32-native] ---
+  ref (autograd): 2.354 ms
+  custom: 0.223 ms
+  vs_ref: 10.55x
+exit=0

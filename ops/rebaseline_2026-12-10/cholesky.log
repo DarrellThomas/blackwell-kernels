@@ -1,0 +1,32 @@
+Blocked Cholesky profiling on NVIDIA GeForce RTX 5090
+
+=== Correctness validation ===
+  N=256, NB=64: PASS (max_err=1.91e-06)
+  N=256, NB=128: PASS (max_err=1.91e-06)
+  N=256, NB=256: PASS (max_err=0.00e+00)
+  N=1024, NB=64: PASS (max_err=7.63e-06)
+  N=1024, NB=128: PASS (max_err=1.14e-05)
+  N=1024, NB=256: PASS (max_err=7.63e-06)
+  N=4096, NB=64: PASS (max_err=4.58e-05)
+  N=4096, NB=128: PASS (max_err=3.05e-05)
+  N=4096, NB=256: PASS (max_err=3.05e-05)
+
+=== Phase profiling (N=4096) ===
+NB     POTRF (ms)     TRSM (ms)      SYRK (ms)      Total (ms)     SYRK %    
+────────────────────────────────────────────────────────────────────────
+32     8.066          6.533          8.305          22.904         36.3      %
+64     4.095          2.766          4.674          11.535         40.5      %
+128    2.696          1.639          2.716          7.051          38.5      %
+256    2.149          1.372          1.746          5.267          33.2      %
+512    1.975          1.164          1.183          4.323          27.4      %
+
+=== Blocked Cholesky vs cuSOLVER ===
+N        NB     Blocked (ms)     cuSOLVER (ms)    Ratio
+──────────────────────────────────────────────────────────────
+1024     512    0.617            0.455            0.74x
+4096     512    4.086            2.006            0.49x
+8192     512    15.972           7.281            0.46x
+
+NOTE: Blocked uses cuBLAS GEMM for SYRK + cuSOLVER for panel.
+Our custom GEMM (1.34x cuBLAS FP8) will accelerate the SYRK step.
+exit=0

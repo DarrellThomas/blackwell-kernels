@@ -73,25 +73,15 @@ load_managed_worker_slots() {
 # - `cwd` defaults to `$REPO_ROOT/<name>` when omitted.
 # Add new projects here when onboarding.
 LOOPS=(
-    # Worker launch_cmd — either Claude or Codex:
-    #   claude --dangerously-skip-permissions
-    #   codex --dangerously-bypass-approvals-and-sandbox --no-alt-screen
     # Format: name|tmux_session|legacy_results_tsv|resume_cmd|launch_cmd|cwd
-    #
-    # --- Active workers (2026-04-09) ---
-    "qv4|qv4||@active-prompt:qv4|claude --dangerously-skip-permissions|$REPO_ROOT/cuquantum"
-    "qv8|qv8||@active-prompt:qv8|claude --dangerously-skip-permissions|$REPO_ROOT/cuquantum"
-    "comfy_render|comfy_render||@active-prompt:comfy_render|claude --dangerously-skip-permissions|$REPO_ROOT/comfy_render"
-    #
-    # --- Previous workers (disabled 2026-04-09) ---
-    # "octave-gpu|octave-gpu||@active-prompt:octave-gpu|codex --dangerously-bypass-approvals-and-sandbox --no-alt-screen|$REPO_ROOT/octave-gpu"
-    # "cx1|cx1||@active-prompt:cx1|codex --dangerously-bypass-approvals-and-sandbox --no-alt-screen|$REPO_ROOT/octave-gpu"
-    # "cx2|cx2||@active-prompt:cx2|codex --dangerously-bypass-approvals-and-sandbox --no-alt-screen|$REPO_ROOT/octave-gpu"
-    # "cx3|cx3||@active-prompt:cx3|codex --dangerously-bypass-approvals-and-sandbox --no-alt-screen|$REPO_ROOT/octave-gpu"
-    # "cx4|cx4||@active-prompt:cx4|codex --dangerously-bypass-approvals-and-sandbox --no-alt-screen|$REPO_ROOT/octave-gpu"
-
-    # --- NEVER add this — chess-training is Darrell's live ML training, not a worker ---
-    # chess-training: RNN training in progress, not a kernel optimization loop
+    # Workers run on Opus (explicit: the user-level default model is not Opus). Max 5.
+    # NEVER add chess-training — it is Darrell's live ML training, not a worker.
+    # --- Active workers (2026-12-10) ---
+    "comfy_render|comfy_render||@active-prompt:comfy_render|claude --model opus --dangerously-skip-permissions|$REPO_ROOT/comfy_render"
+    "mla_attention|mla_attention||@active-prompt:mla_attention|claude --model opus --dangerously-skip-permissions|$REPO_ROOT/attention"
+    "linalg|linalg||@active-prompt:linalg|claude --model opus --dangerously-skip-permissions|$REPO_ROOT/linalg"
+    "numerical|numerical||@active-prompt:numerical|claude --model opus --dangerously-skip-permissions|$REPO_ROOT/numerical"
+    "octave-gpu|octave-gpu||@active-prompt:octave-gpu|claude --model opus --dangerously-skip-permissions|$REPO_ROOT/octave-gpu"
 )
 
 # Staff loops
@@ -105,7 +95,7 @@ LOOPS=(
 # Researcher gets a nudge if idle — it's pull-based (only runs when kicked).
 STAFF_LOOPS=(
     # Same claude/codex choice applies here
-    "researcher|researcher|Read your open messages in the factory DB and handle only those bounded research requests. Stay pull-based, keep outputs concise, and do not proactively fan work out to workers.|claude --dangerously-skip-permissions|$REPO_ROOT/foreman-staff/researcher"
+    "researcher|researcher|Read your open messages in the factory DB and handle only those bounded research requests. Stay pull-based, keep outputs concise, and do not proactively fan work out to workers.|claude --model sonnet --dangerously-skip-permissions|$REPO_ROOT/foreman-staff/researcher"
 )
 
 # --- Source helper modules ---

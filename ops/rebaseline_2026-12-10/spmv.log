@@ -1,0 +1,63 @@
+/data/src/bwk/spmv/benchmarks/bench_spmv.py:50: UserWarning: Sparse CSR tensor support is in beta state. If you miss a functionality in the sparse tensor support, please submit a feature request to https://github.com/pytorch/pytorch/issues. (Triggered internally at /pytorch/aten/src/ATen/SparseCsrTensorImpl.cpp:49.)
+  A = torch.sparse_csr_tensor(
+SpMV Benchmark — NVIDIA GeForce RTX 5090
+
+=== FP32 CSR ===
+Config                        N          nnz  Custom (ms)  cuSPARSE (ms)    Speedup
+──────────────────────────────────────────────────────────────────────────────
+  10K,  10nnz            10,000      100,000        0.007          0.013      1.97x  (136 GB/s)
+  100K, 20nnz           100,000    2,000,000        0.021          0.027      1.29x  (810 GB/s)
+  100K, 50nnz           100,000    5,000,000        0.051          0.056      1.11x  (809 GB/s)
+  1M,   10nnz         1,000,000   10,000,000        0.100          0.108      1.07x  (916 GB/s)
+
+=== FP32 ELL ===
+Config                        N          nnz     ELL (ms)     CSR (ms)  cuSPARSE (ms)   ELL/cuSP
+────────────────────────────────────────────────────────────────────────────────────────
+  10K,  10nnz            10,000      100,000        0.005        0.007          0.013      2.96x  (195 GB/s)
+  100K, 20nnz           100,000    2,000,000        0.019        0.021          0.027      1.41x  (870 GB/s)
+  100K, 50nnz           100,000    5,000,000        0.040        0.053          0.059      1.48x  (1025 GB/s)
+  1M,   10nnz         1,000,000   10,000,000        0.094        0.100          0.108      1.15x  (935 GB/s)
+
+=== FP32 ELL-sorted (rows sorted by median column for L2 locality) ===
+Config                        N          nnz  Sorted (ms)     Unsorted  cuSPARSE (ms)  Sort/cuSP
+────────────────────────────────────────────────────────────────────────────────────────────
+  10K,  10nnz            10,000      100,000        0.005        0.004          0.013      2.92x  (192 GB/s)
+  100K, 20nnz           100,000    2,000,000        0.018        0.019          0.027      1.52x  (937 GB/s)
+  100K, 50nnz           100,000    5,000,000        0.034        0.040          0.061      1.81x  (1201 GB/s)
+  1M,   10nnz         1,000,000   10,000,000        0.086        0.094          0.112      1.30x  (1027 GB/s)
+
+=== FP64 CSR ===
+Config                        N          nnz  Custom (ms)  cuSPARSE (ms)    Speedup
+──────────────────────────────────────────────────────────────────────────────
+  10K,  10nnz            10,000      100,000        0.007          0.014      1.97x  (203 GB/s)
+  100K, 20nnz           100,000    2,000,000        0.023          0.030      1.26x  (1107 GB/s)
+  100K, 50nnz           100,000    5,000,000        0.055          0.060      1.10x  (1128 GB/s)
+  1M,   10nnz         1,000,000   10,000,000        0.110          0.129      1.17x  (1268 GB/s)
+
+=== FP64 ELL-sorted ===
+Config                        N          nnz  Sorted (ms)     CSR (ms)  cuSPARSE (ms)  Sort/cuSP
+────────────────────────────────────────────────────────────────────────────────────────────
+  10K,  10nnz            10,000      100,000        0.004        0.007          0.013      3.03x  (306 GB/s)
+  100K, 20nnz           100,000    2,000,000        0.021        0.024          0.030      1.44x  (1235 GB/s)
+  100K, 50nnz           100,000    5,000,000        0.047        0.055          0.060      1.28x  (1302 GB/s)
+  1M,   10nnz         1,000,000   10,000,000        0.094        0.117          0.238      2.52x  (1440 GB/s)
+
+=== Fused SpMV+DOT (ELL-sorted) vs Separate SpMV + torch.dot ===
+Config                 Fused (ms)  Separate (ms)    Speedup   Saved (us)
+────────────────────────────────────────────────────────────────────────
+  10K,  10nnz               0.010          0.010      1.03x          0.3
+  100K, 20nnz               0.020          0.021      1.04x          0.8
+  100K, 50nnz               0.039          0.037      0.95x         -2.0
+  1M,   10nnz               0.091          0.091      1.00x          0.2
+
+=== FP64 Fused SpMV+DOT (ELL-sorted) vs Separate ===
+Config                 Fused (ms)  Separate (ms)    Speedup   Saved (us)
+────────────────────────────────────────────────────────────────────────
+  10K,  10nnz               0.010          0.010      0.98x         -0.2
+  100K, 20nnz               0.025          0.026      1.03x          0.8
+  100K, 50nnz               0.049          0.049      1.01x          0.5
+  1M,   10nnz               0.112          0.115      1.02x          2.8
+
+primary_custom_ms: 0.018
+primary_vs_ref: 1.52x
+exit=0

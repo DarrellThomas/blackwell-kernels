@@ -1,0 +1,11 @@
+GPU: NVIDIA GeForce RTX 5090
+
+Config                N    Custom (us)   torch.dot (us)    Speedup    BW (GB/s)     BW %
+-------------------------------------------------------------------------------------
+Small            65,536           5.42             5.31      0.98x         96.8     5.4%
+Medium        1,048,576           5.13             5.35      1.04x       1634.7    91.2%
+Large        16,777,216          81.59            82.61      1.01x       1645.1    91.8%
+
+primary_custom_ms: 0.005
+primary_vs_ref: 1.04x
+exit=0

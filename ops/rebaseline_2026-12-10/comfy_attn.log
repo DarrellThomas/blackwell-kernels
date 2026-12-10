@@ -1,0 +1,27 @@
+Benchmarking on NVIDIA GeForce RTX 5090
+torch 2.10.0+cu130  cuDNN 91501  reference = SDPBackend.CUDNN_ATTENTION (forced), secondary = FLASH_ATTENTION
+
+primary_custom_ms: 0.189
+primary_vs_ref: 1.08x
+primary_vs_fa2: 1.08x
+primary_max_err: 0.0046
+
+Config                          Custom     cuDNN       FA2  vs cuDNN   vs FA2  max_err
+──────────────────────────────────────────────────────────────────────────────────────
+B4 H32 N1024 D64                 0.189     0.203     0.202     1.08x    1.07x   0.0048
+B4 H32 N1024 D64 causal          0.104     0.124     0.133     1.19x    1.28x   0.0112
+B1 H8 N2048 D64                  0.057     0.058     0.064     1.01x    1.12x   0.0023
+B2 H8 N2048 D64 causal           0.065     0.086     0.120     1.33x    1.86x   0.0111
+B1 H8 N4096 D64                  0.219     0.222     0.234     1.01x    1.07x   0.0017
+B1 H8 N4096 D64 causal           0.132     0.171     0.236     1.30x    1.79x   0.0090
+B8 H16 N4096 D64                 2.684     2.722     2.555     1.01x    0.95x   0.0034
+B2 H16 N512 D128                 0.029     0.027     0.031     0.94x    1.05x   0.0028
+B2 H8 N2048 D128 causal          0.117     0.177     0.179     1.52x    1.53x   0.0088
+B1 H8 N4096 D128                 0.394     0.432     0.482     1.09x    1.22x   0.0007
+B1 H8 N4096 D128 causal          0.254     0.332     0.339     1.31x    1.34x   0.0075
+B1 H12 N1024 D40                 0.028     0.031     0.039     1.08x    1.39x   0.0027
+B2 H16 N4096 D40 causal          0.328     0.439     0.484     1.34x    1.47x   0.0087
+B1 H1 N16384 D64 causal          0.412     0.446     0.240     1.08x    0.58x   0.0066
+──────────────────────────────────────────────────────────────────────────────────────
+geomean vs cuDNN: 1.154x   causal 1.290x   non-causal 1.032x
+exit=0

@@ -1,69 +1,44 @@
 # Blackwell Kernels — Status
 
-Custom CUDA kernel factory for RTX 5090 (sm_120). DB-driven autonomous optimization loop. 1.5-2x vs cuDNN/cuBLAS.
+Custom CUDA kernel factory for RTX 5090 (sm_120). DB-driven autonomous optimization loop. Results vs cuDNN/cuBLAS/cuSOLVER: see ops/rebaseline_2026-12-10/REPORT.md.
 
 ## Last Touched
 
-2026-04-22 — MLA Attention shipped to primitives shelf v1 (forward 859 LOC + backward 1302 LOC)
-
-## Quick Start
-
-```bash
-cd /data/src/bwk
-CUDA_HOME=/usr/local/cuda-13
-
-# Build a kernel project
-cd gemm && ./build.sh
-
-# Factory management
-python3 common/memory/factory_brain.py jobs                    # List all jobs
-python3 common/memory/factory_brain.py job-show <id>           # Job details
-common/scripts/factory-start.sh                                # Start watchdog + API
-
-# Dashboard
-python3 dashboard.py              # http://localhost:8420
-
-# Research DB search
-common/memory/msearch "<query>" --kernel <type> -k 3
-
-# Start autokernel loop
-# Use /autokernel [tag] from Claude Code
-```
+2026-12-10 — Landed job 65/66 work on main, re-baselined every kernel, cleaned the factory DB, queued jobs 72–77 and the Octave backlog, restarted the factory.
 
 ## Progress
 
-### Shipped to Primitives Shelf (25 kernels)
-- [x] GEMM bf16 — 1.57x cuBLAS @ 4096³
-- [x] GEMM fp8 — 1.84x cuBLAS @ 8192³ (dual-dispatch 64×128 + 128×128)
-- [x] BLAS L1: 6 kernels (axpy, gemv, etc.)
-- [x] BLAS L2/L3: SYRK, TRMM, GEMM batched + fp8, DGEMM
-- [x] LAPACK: QR decomposition, LU decomposition
-- [x] Utilities: SPMV, permute
-- [x] MLA Attention forward + backward (with Python bindings)
+Current measured numbers for every kernel: `ops/rebaseline_2026-12-10/REPORT.md` (supersedes any figure quoted elsewhere).
 
-### In Development
-- [-] Flash Attention D=64/128/40 (job-65) — RE-BASELINED 2026-10-14 vs real cuDNN 9.15 (prior numbers were vs PyTorch FA2): primary 0.98x, geomean 0.99x, causal 1.14x, non-causal 0.86x. Report: `comfy_render/reports/2026-10-13-bwk-vs-cudnn-attention.md`
-- [-] Fused GroupNorm+Linear (job-66) — correctness proven, optimizing
-- [x] Quantum Volume QV4/QV8 simulators — 3500x speedup achieved
+### Shipped to Primitives Shelf (28 files, `verify-primitives.sh` clean)
+- [x] GEMM: FP8 1.57x @ 4096³, FP32 1.75x, DGEMM 1.13x; **BF16 is 0.82–0.98x on most shapes**
+- [x] SYRK / TRMM (BF16, FP32, FP64): 1.75–2.23x @ 4096; TRSM is still cuBLAS delegation (job 76)
+- [x] BLAS L1/L2, batched GEMM/GEMV, permute/swap
+- [x] LAPACK: LU 1.09–1.17x, QR 1.9–2.9x FP32 / ≥1.0x FP64
+- [x] SpMV 1.07–3.0x
+- [x] MLA Attention forward 1.36x SDPA + backward (correct, slow; job 73)
+
+### Merged, awaiting test suites before shipping
+- [-] Multi-Head Attention (job 65) — vs forced cuDNN 9.15: non-causal 1.03x, causal 1.29x, geomean 1.15x
+- [-] GroupNorm + Linear (job 66) — 1.09–3.05x PyTorch; GroupNorm alone 2.8–5.7x
+- Both stopped at the `tests_writing` gate: stress, corner, security and accuracy suites are missing.
+
+### Queued in the factory
+- mla_attention: job 72 BTHD layout (OpenMythos blocker) → job 73 tiled backward
+- comfy_render: 65/66 test suites → 67 weight streaming → 68 Conv2d+GroupNorm → 74 ComfyUI node + Windows build → 75 barrier-stall follow-up
+- linalg: job 76 real TRSM → 77 parity-kernel sweep
+- numerical: job 22 DPOTRF rebuild (needs an FP64 benchmark first)
+- octave-gpu: jobs 40–43, 48, 47, 53 (dlange norms, det, eig, pinv)
 
 ### Factory Infrastructure
-- [x] factory_brain.py — SQLite DB + HTTP API (port 8421) + 28-phase job state machine
-- [x] watchdog.sh — zero-token autonomous coordinator (gates, research, worker restarts)
-- [x] research.db — 56 MB knowledge base (experiments, findings, worker state)
-- [x] Hard-won lessons playbook (24.8 KB optimization reference)
-- [-] Watchdog bash → Python refactor (in progress, backwards-compatible)
-
-## Next Up
-
-0. **Use Ghidra/cuobjdump/ncu to read the reference kernels before optimizing** — see `common/docs/reverse_engineering_reference_kernels.md`. First target: job-65 non-causal gap (2.7x non-MMA instruction overhead vs cuDNN).
-1. **GroupNorm+Linear optimization** (job-66) — correctness done, memory access + pipeline tuning
-2. **D=64 small-batch gap** (0.87-0.88x) — needs Split-K or persistent CTAs
-3. **Research backlog** — attention tiling techniques, fused GroupNorm playbook
+- [x] factory_brain.py — SQLite DB + HTTP API (port 8421) + job state machine
+- [x] watchdog.sh — bash coordinator; worker list is the `LOOPS` array (workers `--model opus`, researcher `--model sonnet`)
+- [ ] Python watchdog (`watchdog_main.py`) — written, never run in production
 
 ## Blocked / Waiting
 
-- Nothing blocked. Watchdog operational on all GPUs, DB consistent, API responsive.
-- 16 dirty files (MLA spec, GroupNorm WIP kernel, watchdog Python refactor) — uncommitted
+- Jobs 52, 62, 63, 69 are stuck at the shipping gate ("invalid shipping plan": they need a single `.cu` source_file or to be reclassified as algorithm jobs).
+- Windows binaries for the ComfyUI node cannot be built on this host.
 
 ## Key Files
 
@@ -81,9 +56,6 @@ common/memory/msearch "<query>" --kernel <type> -k 3
 
 ## Stats
 
-- **29 commits** + 16 uncommitted files
-- **25 shipped kernels**, 2 in active development
-- **181K LOC** CUDA source, **4.5K LOC** Python infrastructure
-- **Remote:** none configured — local-only repo, nothing backed up off-machine. (Intended remote per original setup was `git@github.com:DarrellThomas/blackwell-kernels.git` (private), but `git remote -v` is currently empty. Re-add with `git remote add origin <url>` before pushing.)
+- **Remote:** `origin` = `git@github.com:DarrellThomas/blackwell-kernels.git` (private); kernel worktrees live in the separate `main/` repo (`backup` remote = blackwell-kernels-dev)
 - **Build requires:** `CUDA_HOME=/usr/local/cuda-13`
 - **GPU:** RTX 5090 sm_120 (CUDA_VISIBLE_DEVICES=1)
