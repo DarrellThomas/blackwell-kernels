@@ -47,6 +47,20 @@ constexpr int BWD_WARPS = 4;
 constexpr int BWD_WARP = 32;
 constexpr int BWD_THREADS = BWD_WARPS * BWD_WARP;
 
+// Element strides {batch, head, seq} for every global tensor touched by backward.
+// Lets the kernels read/write [B,H,T,D] or [B,T,H,D] (or any view whose D dim is
+// contiguous) directly — no transpose copies in the wrapper. Passed by value.
+struct MLABwdStrides {
+    int64_t qn[3], qr[3], kn[3], kr[3], v[3], dO[3], o[3];   // BF16 inputs
+    int64_t dqn[3], dqr[3], dkn[3], dkr[3], dv[3];           // FP32 grad outputs
+    int H;
+};
+
+__device__ __forceinline__ int64_t mla_bh_off(const int64_t (&st)[3], int bh, int H)
+{
+    return (int64_t)(bh / H) * st[0] + (int64_t)(bh % H) * st[1];
+}
+
 __device__ __forceinline__ uint32_t bwd_pack_bf16x2(float a, float b)
 {
     __nv_bfloat162 packed = __floats2bfloat162_rn(a, b);
@@ -61,13 +75,13 @@ __global__ void mla_compute_Di_kernel(
     const __nv_bfloat16 *__restrict__ dO,
     const __nv_bfloat16 *__restrict__ O,
     float *__restrict__ Di,
-    int T)
+    int T, const MLABwdStrides st)
 {
     int bh = blockIdx.y;
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= T) return;
-    const __nv_bfloat16 *dO_row = dO + (bh * T + row) * D_V;
-    const __nv_bfloat16 *O_row  = O  + (bh * T + row) * D_V;
+    const __nv_bfloat16 *dO_row = dO + mla_bh_off(st.dO, bh, st.H) + row * st.dO[2];
+    const __nv_bfloat16 *O_row  = O  + mla_bh_off(st.o,  bh, st.H) + row * st.o[2];
     float sum = 0.0f;
     #pragma unroll
     for (int d = 0; d < D_V; d++)
@@ -93,7 +107,7 @@ mla_bwd_dVdK_kernel(
     float *__restrict__ dV_out,     // [BH, S, D_V] FP32
     float *__restrict__ dKn_out,    // [BH, S, D_NOPE] FP32
     float *__restrict__ dKr_out,    // [BH, S, D_ROPE] FP32
-    int T, int S, float scale, bool causal)
+    int T, int S, float scale, bool causal, const MLABwdStrides st)
 {
     constexpr int WARP_KV = BKV / BWD_WARPS;
     constexpr int WARP_KV_TILES = WARP_KV / 16;
@@ -130,12 +144,12 @@ mla_bwd_dVdK_kernel(
     const int warp_id = tid / BWD_WARP;
     const int lane_id = tid % BWD_WARP;
 
-    const __nv_bfloat16 *Qn_bh = Q_nope + bh * T * D_NOPE;
-    const __nv_bfloat16 *Qr_bh = Q_rope + bh * T * D_ROPE;
-    const __nv_bfloat16 *Kn_bh = K_nope + bh * S * D_NOPE;
-    const __nv_bfloat16 *Kr_bh = K_rope + bh * S * D_ROPE;
-    const __nv_bfloat16 *V_bh  = V_in   + bh * S * D_V;
-    const __nv_bfloat16 *dO_bh = dO_in  + bh * T * D_V;
+    const __nv_bfloat16 *Qn_bh = Q_nope + mla_bh_off(st.qn, bh, st.H);
+    const __nv_bfloat16 *Qr_bh = Q_rope + mla_bh_off(st.qr, bh, st.H);
+    const __nv_bfloat16 *Kn_bh = K_nope + mla_bh_off(st.kn, bh, st.H);
+    const __nv_bfloat16 *Kr_bh = K_rope + mla_bh_off(st.kr, bh, st.H);
+    const __nv_bfloat16 *V_bh  = V_in   + mla_bh_off(st.v,  bh, st.H);
+    const __nv_bfloat16 *dO_bh = dO_in  + mla_bh_off(st.dO, bh, st.H);
     const float *L_bh = L + bh * T;
     const float *Di_bh = Di + bh * T;
 
@@ -146,21 +160,21 @@ mla_bwd_dVdK_kernel(
             int r = i / KN_CPR, c = (i % KN_CPR) * 8;
             int gr = kv_start + r;
             bk::cp_async_128_zfill(&smem_Kn[mla_bwd_swizzle<D_NOPE>(r, c)],
-                                   &Kn_bh[gr * D_NOPE + c], gr < S);
+                                   &Kn_bh[gr * st.kn[2] + c], gr < S);
         }
         constexpr int KR_CPR = D_ROPE / 8;
         for (int i = tid; i < BKV * KR_CPR; i += BWD_THREADS) {
             int r = i / KR_CPR, c = (i % KR_CPR) * 8;
             int gr = kv_start + r;
             bk::cp_async_128_zfill(&smem_Kr[mla_bwd_swizzle<D_ROPE>(r, c)],
-                                   &Kr_bh[gr * D_ROPE + c], gr < S);
+                                   &Kr_bh[gr * st.kr[2] + c], gr < S);
         }
         constexpr int V_CPR = D_V / 8;
         for (int i = tid; i < BKV * V_CPR; i += BWD_THREADS) {
             int r = i / V_CPR, c = (i % V_CPR) * 8;
             int gr = kv_start + r;
             bk::cp_async_128_zfill(&smem_V[mla_bwd_swizzle<D_V>(r, c)],
-                                   &V_bh[gr * D_V + c], gr < S);
+                                   &V_bh[gr * st.v[2] + c], gr < S);
         }
     }
     bk::cp_async_commit();
@@ -182,22 +196,15 @@ mla_bwd_dVdK_kernel(
     }
 
     // ---- Inner loop over Q blocks ----
-    int q_end_limit = causal ? min(T, kv_start + BKV) : T;
-    int num_q_blocks = (q_end_limit + BQ - 1) / BQ;
+    // dK/dV for this KV tile receive gradient from every query row q >= kv (causal
+    // masks kv > q). So under causal the live Q range is [kv_start, T) — start at the
+    // Q block containing kv_start and run to the end. (Previously this was bounded
+    // above by kv_start + BKV, which dropped all later Q blocks: wrong dK/dV for T > BKV.)
+    int num_q_blocks = (T + BQ - 1) / BQ;
+    int qb_begin = causal ? (kv_start / BQ) : 0;
 
-    for (int qb = 0; qb < num_q_blocks; qb++) {
+    for (int qb = qb_begin; qb < num_q_blocks; qb++) {
         int q_start = qb * BQ;
-
-        // Skip if this Q block is fully before our KV block (causal: all masked)
-        if (causal && q_start + BQ <= kv_start) {
-            // All Q rows in this block have q_row < kv_start, so kv_col > q_row for all
-            // Wait, causal means mask where kv_col > q_row. If q_start+BQ <= kv_start,
-            // then all q_rows < kv_start <= kv_cols, so all scores are masked. Skip.
-            // Actually no — if q_start < kv_start, some q_rows might still attend to kv_start.
-            // Skip only if ALL kv_cols > ALL q_rows: kv_start > q_start + BQ - 1.
-            // i.e., kv_start >= q_start + BQ. This is the condition above. Correct.
-            continue;
-        }
 
         // Load Q_nope, Q_rope, dO for this Q block
         {
@@ -206,21 +213,21 @@ mla_bwd_dVdK_kernel(
                 int r = i / QN_CPR, c = (i % QN_CPR) * 8;
                 int gr = q_start + r;
                 bk::cp_async_128_zfill(&smem_Qn[mla_bwd_swizzle<D_NOPE>(r, c)],
-                                       &Qn_bh[gr * D_NOPE + c], gr < T);
+                                       &Qn_bh[gr * st.qn[2] + c], gr < T);
             }
             constexpr int QR_CPR = D_ROPE / 8;
             for (int i = tid; i < BQ * QR_CPR; i += BWD_THREADS) {
                 int r = i / QR_CPR, c = (i % QR_CPR) * 8;
                 int gr = q_start + r;
                 bk::cp_async_128_zfill(&smem_Qr[mla_bwd_swizzle<D_ROPE>(r, c)],
-                                       &Qr_bh[gr * D_ROPE + c], gr < T);
+                                       &Qr_bh[gr * st.qr[2] + c], gr < T);
             }
             constexpr int DO_CPR = D_V / 8;
             for (int i = tid; i < BQ * DO_CPR; i += BWD_THREADS) {
                 int r = i / DO_CPR, c = (i % DO_CPR) * 8;
                 int gr = q_start + r;
                 bk::cp_async_128_zfill(&smem_dO[mla_bwd_swizzle<D_V>(r, c)],
-                                       &dO_bh[gr * D_V + c], gr < T);
+                                       &dO_bh[gr * st.dO[2] + c], gr < T);
             }
         }
         bk::cp_async_commit();
@@ -610,28 +617,28 @@ mla_bwd_dVdK_kernel(
             #pragma unroll
             for (int nc = 0; nc < DV_N_CHUNKS; nc++) {
                 int col = nc * 8 + (lane_id % 4) * 2;
-                if (gr0 < S) { dV_out[bh*S*D_V + gr0*D_V + col] = dV_acc[t][nc][0];
-                               dV_out[bh*S*D_V + gr0*D_V + col+1] = dV_acc[t][nc][1]; }
-                if (gr1 < S) { dV_out[bh*S*D_V + gr1*D_V + col] = dV_acc[t][nc][2];
-                               dV_out[bh*S*D_V + gr1*D_V + col+1] = dV_acc[t][nc][3]; }
+                if (gr0 < S) { dV_out[mla_bh_off(st.dv, bh, st.H) + gr0*st.dv[2] + col] = dV_acc[t][nc][0];
+                               dV_out[mla_bh_off(st.dv, bh, st.H) + gr0*st.dv[2] + col+1] = dV_acc[t][nc][1]; }
+                if (gr1 < S) { dV_out[mla_bh_off(st.dv, bh, st.H) + gr1*st.dv[2] + col] = dV_acc[t][nc][2];
+                               dV_out[mla_bh_off(st.dv, bh, st.H) + gr1*st.dv[2] + col+1] = dV_acc[t][nc][3]; }
             }
             // dKn
             #pragma unroll
             for (int nc = 0; nc < DN_N_CHUNKS; nc++) {
                 int col = nc * 8 + (lane_id % 4) * 2;
-                if (gr0 < S) { dKn_out[bh*S*D_NOPE + gr0*D_NOPE + col] = dKn_acc[t][nc][0];
-                               dKn_out[bh*S*D_NOPE + gr0*D_NOPE + col+1] = dKn_acc[t][nc][1]; }
-                if (gr1 < S) { dKn_out[bh*S*D_NOPE + gr1*D_NOPE + col] = dKn_acc[t][nc][2];
-                               dKn_out[bh*S*D_NOPE + gr1*D_NOPE + col+1] = dKn_acc[t][nc][3]; }
+                if (gr0 < S) { dKn_out[mla_bh_off(st.dkn, bh, st.H) + gr0*st.dkn[2] + col] = dKn_acc[t][nc][0];
+                               dKn_out[mla_bh_off(st.dkn, bh, st.H) + gr0*st.dkn[2] + col+1] = dKn_acc[t][nc][1]; }
+                if (gr1 < S) { dKn_out[mla_bh_off(st.dkn, bh, st.H) + gr1*st.dkn[2] + col] = dKn_acc[t][nc][2];
+                               dKn_out[mla_bh_off(st.dkn, bh, st.H) + gr1*st.dkn[2] + col+1] = dKn_acc[t][nc][3]; }
             }
             // dKr
             #pragma unroll
             for (int nc = 0; nc < DR_N_CHUNKS; nc++) {
                 int col = nc * 8 + (lane_id % 4) * 2;
-                if (gr0 < S) { dKr_out[bh*S*D_ROPE + gr0*D_ROPE + col] = dKr_acc[t][nc][0];
-                               dKr_out[bh*S*D_ROPE + gr0*D_ROPE + col+1] = dKr_acc[t][nc][1]; }
-                if (gr1 < S) { dKr_out[bh*S*D_ROPE + gr1*D_ROPE + col] = dKr_acc[t][nc][2];
-                               dKr_out[bh*S*D_ROPE + gr1*D_ROPE + col+1] = dKr_acc[t][nc][3]; }
+                if (gr0 < S) { dKr_out[mla_bh_off(st.dkr, bh, st.H) + gr0*st.dkr[2] + col] = dKr_acc[t][nc][0];
+                               dKr_out[mla_bh_off(st.dkr, bh, st.H) + gr0*st.dkr[2] + col+1] = dKr_acc[t][nc][1]; }
+                if (gr1 < S) { dKr_out[mla_bh_off(st.dkr, bh, st.H) + gr1*st.dkr[2] + col] = dKr_acc[t][nc][2];
+                               dKr_out[mla_bh_off(st.dkr, bh, st.H) + gr1*st.dkr[2] + col+1] = dKr_acc[t][nc][3]; }
             }
         }
     }
@@ -655,7 +662,7 @@ mla_bwd_dQ_kernel(
     const float *__restrict__ Di,
     float *__restrict__ dQn_out,   // [BH, T, D_NOPE] FP32
     float *__restrict__ dQr_out,   // [BH, T, D_ROPE] FP32
-    int T, int S, float scale, bool causal)
+    int T, int S, float scale, bool causal, const MLABwdStrides st)
 {
     // Mirrors forward: each warp handles WARP_Q = BQ/4 rows
     constexpr int WARP_Q = BQ / BWD_WARPS;
@@ -691,10 +698,10 @@ mla_bwd_dQ_kernel(
     const int warp_id = tid / BWD_WARP;
     const int lane_id = tid % BWD_WARP;
 
-    const __nv_bfloat16 *Kn_bh = K_nope + bh * S * D_NOPE;
-    const __nv_bfloat16 *Kr_bh = K_rope + bh * S * D_ROPE;
-    const __nv_bfloat16 *V_bh  = V_in   + bh * S * D_V;
-    const __nv_bfloat16 *dO_bh = dO_in  + bh * T * D_V;
+    const __nv_bfloat16 *Kn_bh = K_nope + mla_bh_off(st.kn, bh, st.H);
+    const __nv_bfloat16 *Kr_bh = K_rope + mla_bh_off(st.kr, bh, st.H);
+    const __nv_bfloat16 *V_bh  = V_in   + mla_bh_off(st.v,  bh, st.H);
+    const __nv_bfloat16 *dO_bh = dO_in  + mla_bh_off(st.dO, bh, st.H);
     const float *L_bh = L + bh * T;
     const float *Di_bh = Di + bh * T;
 
@@ -712,14 +719,14 @@ mla_bwd_dQ_kernel(
             int r = i / QN_CPR, c = (i % QN_CPR) * 8;
             int gr = q_start + r;
             bk::cp_async_128_zfill(&smem_Qn_tmp[mla_bwd_swizzle<D_NOPE>(r, c)],
-                                   &(Q_nope + bh * T * D_NOPE)[gr * D_NOPE + c], gr < T);
+                                   &(Q_nope + mla_bh_off(st.qn, bh, st.H))[gr * st.qn[2] + c], gr < T);
         }
         constexpr int QR_CPR = D_ROPE / 8;
         for (int i = tid; i < BQ * QR_CPR; i += BWD_THREADS) {
             int r = i / QR_CPR, c = (i % QR_CPR) * 8;
             int gr = q_start + r;
             bk::cp_async_128_zfill(&smem_Qr_tmp[mla_bwd_swizzle<D_ROPE>(r, c)],
-                                   &(Q_rope + bh * T * D_ROPE)[gr * D_ROPE + c], gr < T);
+                                   &(Q_rope + mla_bh_off(st.qr, bh, st.H))[gr * st.qr[2] + c], gr < T);
         }
         bk::cp_async_commit();
         bk::cp_async_wait<0>();
@@ -758,7 +765,7 @@ mla_bwd_dQ_kernel(
             int r = i / DO_CPR, c = (i % DO_CPR) * 8;
             int gr = q_start + r;
             bk::cp_async_128_zfill(&smem_dO[mla_bwd_swizzle<D_V>(r, c)],
-                                   &dO_bh[gr * D_V + c], gr < T);
+                                   &dO_bh[gr * st.dO[2] + c], gr < T);
         }
     }
     bk::cp_async_commit();
@@ -796,21 +803,21 @@ mla_bwd_dQ_kernel(
             int r = i / KN_CPR, c = (i % KN_CPR) * 8; \
             int gr = (kv_start_val) + r; \
             bk::cp_async_128_zfill(&smem_Kn[mla_bwd_swizzle<D_NOPE>(r, c)], \
-                                   &Kn_bh[gr * D_NOPE + c], gr < S); \
+                                   &Kn_bh[gr * st.kn[2] + c], gr < S); \
         } \
         constexpr int KR_CPR = D_ROPE / 8; \
         for (int i = tid; i < BKV * KR_CPR; i += BWD_THREADS) { \
             int r = i / KR_CPR, c = (i % KR_CPR) * 8; \
             int gr = (kv_start_val) + r; \
             bk::cp_async_128_zfill(&smem_Kr[mla_bwd_swizzle<D_ROPE>(r, c)], \
-                                   &Kr_bh[gr * D_ROPE + c], gr < S); \
+                                   &Kr_bh[gr * st.kr[2] + c], gr < S); \
         } \
         constexpr int V_CPR = D_V / 8; \
         for (int i = tid; i < BKV * V_CPR; i += BWD_THREADS) { \
             int r = i / V_CPR, c = (i % V_CPR) * 8; \
             int gr = (kv_start_val) + r; \
             bk::cp_async_128_zfill(&smem_V[mla_bwd_swizzle<D_V>(r, c)], \
-                                   &V_bh[gr * D_V + c], gr < S); \
+                                   &V_bh[gr * st.v[2] + c], gr < S); \
         } \
     }
 
@@ -1121,18 +1128,18 @@ mla_bwd_dQ_kernel(
             #pragma unroll
             for (int nc = 0; nc < DN_N_CHUNKS; nc++) {
                 int col = nc * 8 + (lane_id % 4) * 2;
-                if (gr0 < T) { dQn_out[bh*T*D_NOPE + gr0*D_NOPE + col] = dQn_acc[t][nc][0];
-                               dQn_out[bh*T*D_NOPE + gr0*D_NOPE + col+1] = dQn_acc[t][nc][1]; }
-                if (gr1 < T) { dQn_out[bh*T*D_NOPE + gr1*D_NOPE + col] = dQn_acc[t][nc][2];
-                               dQn_out[bh*T*D_NOPE + gr1*D_NOPE + col+1] = dQn_acc[t][nc][3]; }
+                if (gr0 < T) { dQn_out[mla_bh_off(st.dqn, bh, st.H) + gr0*st.dqn[2] + col] = dQn_acc[t][nc][0];
+                               dQn_out[mla_bh_off(st.dqn, bh, st.H) + gr0*st.dqn[2] + col+1] = dQn_acc[t][nc][1]; }
+                if (gr1 < T) { dQn_out[mla_bh_off(st.dqn, bh, st.H) + gr1*st.dqn[2] + col] = dQn_acc[t][nc][2];
+                               dQn_out[mla_bh_off(st.dqn, bh, st.H) + gr1*st.dqn[2] + col+1] = dQn_acc[t][nc][3]; }
             }
             #pragma unroll
             for (int nc = 0; nc < DR_N_CHUNKS; nc++) {
                 int col = nc * 8 + (lane_id % 4) * 2;
-                if (gr0 < T) { dQr_out[bh*T*D_ROPE + gr0*D_ROPE + col] = dQr_acc[t][nc][0];
-                               dQr_out[bh*T*D_ROPE + gr0*D_ROPE + col+1] = dQr_acc[t][nc][1]; }
-                if (gr1 < T) { dQr_out[bh*T*D_ROPE + gr1*D_ROPE + col] = dQr_acc[t][nc][2];
-                               dQr_out[bh*T*D_ROPE + gr1*D_ROPE + col+1] = dQr_acc[t][nc][3]; }
+                if (gr0 < T) { dQr_out[mla_bh_off(st.dqr, bh, st.H) + gr0*st.dqr[2] + col] = dQr_acc[t][nc][0];
+                               dQr_out[mla_bh_off(st.dqr, bh, st.H) + gr0*st.dqr[2] + col+1] = dQr_acc[t][nc][1]; }
+                if (gr1 < T) { dQr_out[mla_bh_off(st.dqr, bh, st.H) + gr1*st.dqr[2] + col] = dQr_acc[t][nc][2];
+                               dQr_out[mla_bh_off(st.dqr, bh, st.H) + gr1*st.dqr[2] + col+1] = dQr_acc[t][nc][3]; }
             }
         }
     }
@@ -1149,7 +1156,8 @@ void mla_attn_bwd_launch(
     const __nv_bfloat16 *K_nope, const __nv_bfloat16 *K_rope,
     const __nv_bfloat16 *V, const float *L, const float *Di,
     float *dV, float *dKn, float *dKr,
-    int BH, int T, int S, float scale, bool causal, cudaStream_t stream)
+    int BH, int T, int S, float scale, bool causal, const MLABwdStrides &st,
+    cudaStream_t stream)
 {
     // dVdK needs BKV divisible by 64 for WARP_KV=16 MMA tiles with 4 warps
     constexpr int BKV = 64;
@@ -1167,29 +1175,29 @@ void mla_attn_bwd_launch(
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
     kernel<<<grid, block, smem_bytes, stream>>>(
         Q_nope, Q_rope, K_nope, K_rope, V, dO, L, Di,
-        dV, dKn, dKr, T, S, scale, causal);
+        dV, dKn, dKr, T, S, scale, causal, st);
 }
 
 template void mla_attn_bwd_launch<48, 16, 48>(
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const float*, const float*, float*, float*, float*,
-    int, int, int, float, bool, cudaStream_t);
+    int, int, int, float, bool, const MLABwdStrides&, cudaStream_t);
 template void mla_attn_bwd_launch<64, 32, 64>(
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const float*, const float*, float*, float*, float*,
-    int, int, int, float, bool, cudaStream_t);
+    int, int, int, float, bool, const MLABwdStrides&, cudaStream_t);
 template void mla_attn_bwd_launch<96, 32, 96>(
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const float*, const float*, float*, float*, float*,
-    int, int, int, float, bool, cudaStream_t);
+    int, int, int, float, bool, const MLABwdStrides&, cudaStream_t);
 template void mla_attn_bwd_launch<128, 64, 128>(
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const float*, const float*, float*, float*, float*,
-    int, int, int, float, bool, cudaStream_t);
+    int, int, int, float, bool, const MLABwdStrides&, cudaStream_t);
 
 } // namespace bk
 
@@ -1200,24 +1208,63 @@ std::vector<torch::Tensor> mla_attn_backward(
     torch::Tensor dO, torch::Tensor Q_nope, torch::Tensor Q_rope,
     torch::Tensor K_nope, torch::Tensor K_rope,
     torch::Tensor V, torch::Tensor O, torch::Tensor L,
-    float scale, bool causal)
+    float scale, bool causal,
+    bool bthd_layout = false)  // true = [B,T,H,D], false = [B,H,T,D] (default)
 {
-    int B = Q_nope.size(0), H = Q_nope.size(1), T = Q_nope.size(2), S = K_nope.size(2);
+    // All BF16 tensors are read in place via strides (no transpose / contiguous copies).
+    // cp.async 128-bit loads need a contiguous D dim, 16B-aligned base, and B/H/T
+    // strides that are multiples of 8 elements. dO and O are read with scalar loads
+    // (Di kernel) and cp.async (dO tile loads), so they get the same checks.
+    for (const auto *t : {&dO, &Q_nope, &Q_rope, &K_nope, &K_rope, &V, &O}) {
+        TORCH_CHECK(t->is_cuda() && t->dtype() == torch::kBFloat16,
+                    "MLA backward: BF16 CUDA tensors required");
+        TORCH_CHECK(t->dim() == 4, "MLA backward: inputs must be 4D");
+        TORCH_CHECK(t->stride(3) == 1, "MLA backward: D dimension must be contiguous");
+        TORCH_CHECK(t->stride(0) % 8 == 0 && t->stride(1) % 8 == 0 && t->stride(2) % 8 == 0,
+                    "MLA backward: B/H/T strides must be multiples of 8 elements (16B)");
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0,
+                    "MLA backward: data pointer must be 16-byte aligned");
+    }
+
+    const int dim_h = bthd_layout ? 2 : 1;
+    const int dim_t = bthd_layout ? 1 : 2;
+    int B = Q_nope.size(0), H = Q_nope.size(dim_h);
+    int T = Q_nope.size(dim_t), S = K_nope.size(dim_t);
     int d_nope = Q_nope.size(3), d_rope = Q_rope.size(3), d_v = V.size(3);
     int BH = B * H;
     auto f32 = torch::kFloat32;
     auto bf16 = torch::kBFloat16;
     auto stream = at::cuda::getCurrentCUDAStream();
 
-    // Flatten batch*heads
-    auto Qn = Q_nope.reshape({BH, T, d_nope});
-    auto Qr = Q_rope.reshape({BH, T, d_rope});
-    auto Kn = K_nope.reshape({BH, S, d_nope});
-    auto Kr = K_rope.reshape({BH, S, d_rope});
-    auto Vr = V.reshape({BH, S, d_v});
-    auto dO_flat = dO.reshape({BH, T, d_v});
-    auto O_flat = O.reshape({BH, T, d_v});
-    auto L_flat = L.reshape({BH, T});
+    // L is internal [B,H,T] FP32 from forward — always contiguous.
+    auto L_flat = L.contiguous();
+    TORCH_CHECK(L_flat.numel() == (int64_t)BH * T, "MLA backward: L shape mismatch");
+
+    // FP32 gradient buffers in the caller's layout, so the final BF16 cast
+    // returns tensors that already match the inputs (no transpose copy).
+    auto opts32 = Q_nope.options().dtype(f32);
+    auto alloc = [&](int len, int d) {
+        return bthd_layout ? torch::empty({B, len, H, d}, opts32)
+                           : torch::empty({B, H, len, d}, opts32);
+    };
+    auto dQn_f32 = alloc(T, d_nope);
+    auto dQr_f32 = alloc(T, d_rope);
+    auto dKn_f32 = alloc(S, d_nope);
+    auto dKr_f32 = alloc(S, d_rope);
+    auto dV_f32  = alloc(S, d_v);
+
+    MLABwdStrides st;
+    auto fill = [&](int64_t (&dst)[3], const torch::Tensor &t) {
+        dst[0] = t.stride(0); dst[1] = t.stride(dim_h); dst[2] = t.stride(dim_t);
+    };
+    fill(st.qn, Q_nope); fill(st.qr, Q_rope);
+    fill(st.kn, K_nope); fill(st.kr, K_rope); fill(st.v, V);
+    fill(st.dO, dO); fill(st.o, O);
+    fill(st.dqn, dQn_f32); fill(st.dqr, dQr_f32);
+    fill(st.dkn, dKn_f32); fill(st.dkr, dKr_f32); fill(st.dv, dV_f32);
+    st.H = H;
+
+    #define BF16P(t) reinterpret_cast<const __nv_bfloat16*>((t).data_ptr())
 
     // Step 1: Compute Di = rowsum(dO * O)
     auto Di = torch::empty({BH, T}, L.options());
@@ -1226,42 +1273,32 @@ std::vector<torch::Tensor> mla_attn_backward(
         dim3 grid((T + threads - 1) / threads, BH);
         #define LAUNCH_DI(DV) \
             if (d_v == DV) mla_compute_Di_kernel<DV><<<grid, threads, 0, stream>>>( \
-                reinterpret_cast<const __nv_bfloat16*>(dO_flat.data_ptr()), \
-                reinterpret_cast<const __nv_bfloat16*>(O_flat.data_ptr()), \
-                Di.data_ptr<float>(), T);
+                BF16P(dO), BF16P(O), Di.data_ptr<float>(), T, st);
         LAUNCH_DI(48) else LAUNCH_DI(64) else LAUNCH_DI(96) else LAUNCH_DI(128)
         #undef LAUNCH_DI
     }
-
-    // Output tensors — FP32 (kernels accumulate in FP32, convert at store time)
-    // We keep FP32 for accumulation precision, convert to BF16 at the very end
-    auto dV_f32 = torch::empty({BH, S, d_v}, Qn.options().dtype(f32));
-    auto dKn_f32 = torch::empty({BH, S, d_nope}, Qn.options().dtype(f32));
-    auto dKr_f32 = torch::empty({BH, S, d_rope}, Qn.options().dtype(f32));
 
     // Step 2: Fused dV + dK kernel
     #define MLA_BWD_DISPATCH(DN, DR, DV) \
         if (d_nope == DN && d_rope == DR && d_v == DV) { \
             bk::mla_attn_bwd_launch<DN, DR, DV>( \
-                reinterpret_cast<const __nv_bfloat16*>(dO_flat.data_ptr()), \
-                reinterpret_cast<const __nv_bfloat16*>(Qn.data_ptr()), \
-                reinterpret_cast<const __nv_bfloat16*>(Qr.data_ptr()), \
-                reinterpret_cast<const __nv_bfloat16*>(Kn.data_ptr()), \
-                reinterpret_cast<const __nv_bfloat16*>(Kr.data_ptr()), \
-                reinterpret_cast<const __nv_bfloat16*>(Vr.data_ptr()), \
+                BF16P(dO), BF16P(Q_nope), BF16P(Q_rope), \
+                BF16P(K_nope), BF16P(K_rope), BF16P(V), \
                 L_flat.data_ptr<float>(), Di.data_ptr<float>(), \
                 dV_f32.data_ptr<float>(), dKn_f32.data_ptr<float>(), dKr_f32.data_ptr<float>(), \
-                BH, T, S, scale, causal, stream); \
+                BH, T, S, scale, causal, st, stream); \
         }
     MLA_BWD_DISPATCH(48, 16, 48)
     else MLA_BWD_DISPATCH(64, 32, 64)
     else MLA_BWD_DISPATCH(96, 32, 96)
     else MLA_BWD_DISPATCH(128, 64, 128)
+    else {
+        TORCH_CHECK(false, "Unsupported MLA dimensions: d_nope=", d_nope,
+                    " d_rope=", d_rope, " d_v=", d_v);
+    }
     #undef MLA_BWD_DISPATCH
 
     // Step 3: Fused dQ kernel
-    auto dQn_f32 = torch::empty({BH, T, d_nope}, Qn.options().dtype(f32));
-    auto dQr_f32 = torch::empty({BH, T, d_rope}, Qn.options().dtype(f32));
     {
         constexpr int BKV = 48;  // Match dVdK tile size
         constexpr int BQ = 64;
@@ -1277,15 +1314,11 @@ std::vector<torch::Tensor> mla_attn_backward(
                 if (dq_smem > 48*1024) \
                     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, dq_smem); \
                 kern<<<grid, block, dq_smem, stream>>>( \
-                    reinterpret_cast<const __nv_bfloat16*>(Qn.data_ptr()), \
-                    reinterpret_cast<const __nv_bfloat16*>(Qr.data_ptr()), \
-                    reinterpret_cast<const __nv_bfloat16*>(Kn.data_ptr()), \
-                    reinterpret_cast<const __nv_bfloat16*>(Kr.data_ptr()), \
-                    reinterpret_cast<const __nv_bfloat16*>(Vr.data_ptr()), \
-                    reinterpret_cast<const __nv_bfloat16*>(dO_flat.data_ptr()), \
+                    BF16P(Q_nope), BF16P(Q_rope), BF16P(K_nope), BF16P(K_rope), \
+                    BF16P(V), BF16P(dO), \
                     L_flat.data_ptr<float>(), Di.data_ptr<float>(), \
                     dQn_f32.data_ptr<float>(), dQr_f32.data_ptr<float>(), \
-                    T, S, scale, causal); \
+                    T, S, scale, causal, st); \
             }
         MLA_DQ_DISPATCH(48, 16, 48)
         else MLA_DQ_DISPATCH(64, 32, 64)
@@ -1293,10 +1326,9 @@ std::vector<torch::Tensor> mla_attn_backward(
         else MLA_DQ_DISPATCH(128, 64, 128)
         #undef MLA_DQ_DISPATCH
     }
+    #undef BF16P
 
-    return {dQn_f32.to(bf16).reshape({B,H,T,d_nope}),
-            dQr_f32.to(bf16).reshape({B,H,T,d_rope}),
-            dKn_f32.to(bf16).reshape({B,H,S,d_nope}),
-            dKr_f32.to(bf16).reshape({B,H,S,d_rope}),
-            dV_f32.to(bf16).reshape({B,H,S,d_v})};
+    // FP32 -> BF16 cast; shapes/layout already match the inputs.
+    return {dQn_f32.to(bf16), dQr_f32.to(bf16),
+            dKn_f32.to(bf16), dKr_f32.to(bf16), dV_f32.to(bf16)};
 }

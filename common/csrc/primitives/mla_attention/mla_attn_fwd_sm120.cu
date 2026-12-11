@@ -793,7 +793,16 @@ std::vector<torch::Tensor> mla_attn_forward(
     TORCH_CHECK(K_nope.is_cuda() && K_nope.dtype() == torch::kBFloat16);
     TORCH_CHECK(K_rope.is_cuda() && K_rope.dtype() == torch::kBFloat16);
     TORCH_CHECK(V.is_cuda() && V.dtype() == torch::kBFloat16);
-    TORCH_CHECK(Q_nope.stride(3) == 1, "D dimension must be contiguous");
+    // cp.async 128-bit loads: every tensor needs a contiguous D dim, 16-byte aligned
+    // base pointer, and batch/head/seq strides that are multiples of 8 elements.
+    for (const auto *t : {&Q_nope, &Q_rope, &K_nope, &K_rope, &V}) {
+        TORCH_CHECK(t->dim() == 4, "MLA inputs must be 4D");
+        TORCH_CHECK(t->stride(3) == 1, "MLA inputs: D dimension must be contiguous");
+        TORCH_CHECK(t->stride(0) % 8 == 0 && t->stride(1) % 8 == 0 && t->stride(2) % 8 == 0,
+                    "MLA inputs: B/H/T strides must be multiples of 8 elements (16B)");
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0,
+                    "MLA inputs: data pointer must be 16-byte aligned");
+    }
 
     int B = Q_nope.size(0);
     int d_nope = Q_nope.size(3);
@@ -819,12 +828,15 @@ std::vector<torch::Tensor> mla_attn_forward(
     auto vs = V.strides();
     int64_t v_sb = vs[0], v_sh = vs[dim_h], v_ss = vs[dim_t];
 
-    // Output is always [B,H,T,D_V] contiguous (internal layout)
-    auto O_out = torch::empty({BH, T, d_v}, V.options());
-    auto L_out = torch::empty({BH, T}, Q_nope.options().dtype(torch::kFloat32));
+    // Output O follows the input layout: [B,T,H,D_V] for BTHD, [B,H,T,D_V] for BHTD.
+    // Both are written directly by the kernel via strides (no transpose copy).
+    // L is always [B,H,T] FP32 (internal, consumed only by backward).
+    auto O_out = bthd_layout ? torch::empty({B, T, H, d_v}, V.options())
+                             : torch::empty({B, H, T, d_v}, V.options());
+    auto L_out = torch::empty({B, H, T}, Q_nope.options().dtype(torch::kFloat32));
     int64_t o_sb = (int64_t)H * T * d_v;
-    int64_t o_sh = (int64_t)T * d_v;
-    int64_t o_ss = (int64_t)d_v;
+    int64_t o_sh = bthd_layout ? (int64_t)d_v : (int64_t)T * d_v;
+    int64_t o_ss = bthd_layout ? (int64_t)H * d_v : (int64_t)d_v;
 
     auto stream = at::cuda::getCurrentCUDAStream();
 
@@ -855,5 +867,5 @@ std::vector<torch::Tensor> mla_attn_forward(
 
     #undef MLA_DISPATCH
 
-    return {O_out.reshape({B, H, T, d_v}), L_out.reshape({B, H, T})};
+    return {O_out, L_out};
 }
